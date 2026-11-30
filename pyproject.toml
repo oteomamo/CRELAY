@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crelay"
+version = "0.1.0"
+description = "KV-cache compression for LLM inference: attention-similarity KV-head merging and token-axis eviction, applied inside vLLM workers"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "vllm==0.11.0",
+    "torch",
+    "transformers",
+    "accelerate",
+    "huggingface_hub",
+    "numpy",
+    "scipy",
+    "scikit-learn",
+    "joblib",
+    "lm-eval",
+    "datasets",
+]
+
+[project.urls]
+Homepage = "https://github.com/oteomamo/CRELAY"
+
+[tool.setuptools.packages.find]
+include = ["CRELAY*"]
