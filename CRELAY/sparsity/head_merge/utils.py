@@ -152,6 +152,52 @@ def resolve_calibration_placement(model_id: str, device: str = "cuda:0",
     return {"needs_to_device": True}
 
 
+def load_calibration_model(model_id: str, device: str = "cuda:0", attn: str = "sdpa"):
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    if not torch.cuda.is_available():
+        device = "cpu"
+    dtype = resolve_calibration_dtype(
+        AutoConfig.from_pretrained(model_id, trust_remote_code=True))
+    placement = resolve_calibration_placement(model_id, device=device)
+    to_device = placement.pop("needs_to_device", True)
+    tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id, torch_dtype=dtype, low_cpu_mem_usage=True,
+        attn_implementation=attn, **placement)
+    return (model.to(device) if to_device else model).eval(), tokenizer, dtype
+
+
+def calibration_tokens(tokenizer, text_file: Optional[str] = None,
+                       held_out: bool = False) -> List[int]:
+    if text_file:
+        with open(text_file, encoding="utf-8") as f:
+            ids = tokenizer(f.read(), add_special_tokens=False,
+                            verbose=False).input_ids
+        cut = len(ids) - len(ids) // 10
+        return ids[cut:] if held_out else ids[:cut]
+
+    from datasets import load_dataset
+    rows = load_dataset("wikitext", "wikitext-2-raw-v1",
+                        split="validation" if held_out else "train")["text"]
+    text = "\n".join(t for t in rows[:12000] if t.strip())
+    return tokenizer(text, add_special_tokens=False, verbose=False).input_ids
+
+
+def cut_passages(tokenizer, ids: List[int], n: int,
+                 length: int = 1024) -> torch.Tensor:
+    bos = [tokenizer.bos_token_id] if tokenizer.bos_token_id is not None else []
+    take = length - len(bos)
+    if len(ids) < take:
+        raise ValueError(
+            f"[Calibration] this part of the text has {len(ids)} tokens and one "
+            f"passage needs {take}. Use a longer text; {10 * take} tokens are "
+            f"enough for every part.")
+    n = min(n, len(ids) // take)
+    step = (len(ids) - take) // n
+    return torch.tensor([bos + ids[i * step:i * step + take] for i in range(n)])
+
+
 def resolve_model_architecture(model_or_config) -> Tuple[int, int, int]:
     if hasattr(model_or_config, "config"):
         cfg = model_or_config.config
