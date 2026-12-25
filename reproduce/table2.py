@@ -64,6 +64,17 @@ def setting_name(setting):
     return "baseline" if setting == "baseline" else str(setting)
 
 
+def belongs(row, arm, args):
+    return (row["model"] == arm["key"] and row.get("model_id") == arm["entry"]["id"]
+            and row.get("setting") == setting_name(arm["setting"])
+            and (arm["plan_dir"] is None or arm["signature"] is not None)
+            and row.get("plan") == arm.get("plan_name")
+            and row.get("signature") == arm["signature"]
+            and row.get("limit") == args.limit
+            and row.get("max_model_len", 4096) == args.max_model_len
+            and row.get("begin_token", "tokenizer") == args.begin_token)
+
+
 def main():
     args = parse_args()
     out = pathlib.Path(args.out).resolve()
@@ -73,7 +84,7 @@ def main():
     stages = set(args.stage.split(","))
     tasks = [t for t in args.tasks.split(",") if t]
     paths = common.parse_model_paths(args.model_path)
-    models = [common.resolve_model(m, paths) for m in args.models.split(",") if m]
+    models = common.resolve_models(args.models, paths)
     settings = ["baseline" if s == "baseline" else int(s) for s in args.settings.split(",") if s]
     merged = [s for s in settings if s != "baseline"]
     if args.plan and (len(models) != 1 or len(merged) != 1):
@@ -88,6 +99,7 @@ def main():
         calib_name = f"long_{args.calib_length}x{args.calib_prompts}"
         feature = "final"
         prompts = dict(source="haystack", length=args.calib_length, n=args.calib_prompts)
+    calib_name += common.layers_tag(args.layers)
 
     arms, calib_jobs = [], []
     for key, entry in models:
@@ -101,14 +113,15 @@ def main():
                        else PROTECT.get(key, {}).get(s, []))
             name = f"{calib_name}_t{s}" + (f"_p{'-'.join(map(str, protect))}" if protect else "")
             if args.plan:
-                name = f"imported_t{s}"
+                name = common.imported_name(args.plan, s)
             arms.append(dict(key=key, entry=entry, setting=s, protect=protect, plan_name=name,
                              plan_dir=out / "plans" / key / name, proposal_file=proposal_file))
-        if merged and not args.plan and (args.recalibrate or not proposal_file.exists()):
+        if "calibrate" in stages and merged and not args.plan:
             layers = layers or common.default_layers(entry, entry["id"])
-            calib_jobs.append((f"calibrate_{key}_{calib_name}", "calibrate", dict(
-                model_id=entry["id"], feature=feature, layers=layers,
-                items=[dict(out=str(proposal_file), prompts=prompts)])))
+            if args.recalibrate or not common.read_proposal(proposal_file, entry["id"], layers):
+                calib_jobs.append((f"calibrate_{key}_{calib_name}", "calibrate", dict(
+                    model_id=entry["id"], feature=feature, layers=layers,
+                    items=[dict(out=str(proposal_file), prompts=prompts)])))
 
     if "calibrate" in stages:
         failed = common.run_jobs(calib_jobs, gpus, out)
@@ -128,20 +141,20 @@ def main():
                   f"KV heads = {meta['achieved']:.2%}, merged layers {common.format_layers(kept)}, "
                   f"K={[meta['per_layer_k'][i] for i in kept]} -> {arm['plan_dir']}")
 
+    for arm in arms:
+        arm["signature"] = common.served_signature(arm["plan_dir"])
+
     if "eval" in stages:
-        done = set() if args.force else {
-            (r["model"], r["setting"], r.get("plan"), r["task"], r.get("limit"))
-            for r in common.read_jsonl(results)
-            if r.get("begin_token", "tokenizer") == args.begin_token}
+        rows = [] if args.force else common.read_jsonl(results)
         jobs = []
         for arm in arms:
             s = setting_name(arm["setting"])
-            todo = [t for t in tasks
-                    if (arm["key"], s, arm.get("plan_name"), t, args.limit) not in done]
+            done = {r["task"] for r in rows if belongs(r, arm, args)}
+            todo = [t for t in tasks if t not in done]
             if not todo:
                 continue
-            if arm["plan_dir"] is not None and common.load_plan_meta(arm["plan_dir"]) is None:
-                sys.exit(f"no plan at {arm['plan_dir']}; run the calibrate stage first")
+            if arm["plan_dir"] is not None:
+                common.check_plan(arm["plan_dir"], arm["entry"]["id"])
             jobs.append((f"eval_{arm['key']}_{s}", "lmeval", dict(
                 model_id=arm["entry"]["id"], tasks=todo, limit=args.limit,
                 plan=str(arm["plan_dir"]) if arm["plan_dir"] is not None else None,
@@ -150,26 +163,27 @@ def main():
                 add_bos_token=(None if args.begin_token == "tokenizer"
                                else common.is_gemma(arm["entry"]["id"])),
                 row=dict(model=arm["key"], model_id=arm["entry"]["id"], setting=s,
-                         plan=arm.get("plan_name"), begin_token=args.begin_token))))
+                         plan=arm.get("plan_name"), signature=arm["signature"],
+                         max_model_len=args.max_model_len, begin_token=args.begin_token))))
         failed = common.run_jobs(jobs, gpus, out)
         if failed:
             eval_failed = failed
             print(f"[eval] failed jobs: {failed}")
 
     if "table" in stages:
-        plan_of = {(a["key"], setting_name(a["setting"])): a.get("plan_name") for a in arms}
-        render(out, results, models, settings, tasks, args.limit, plan_of, args.begin_token)
+        render(out, results, models, settings, tasks, arms, args)
     if eval_failed:
         sys.exit(f"[eval] failed jobs: {eval_failed}")
 
 
-def render(out, results, models, settings, tasks, limit, plan_of, begin_token):
-    latest = {}
-    for r in common.read_jsonl(results):
-        if r.get("begin_token", "tokenizer") != begin_token:
-            continue
-        if r.get("limit") == limit and plan_of.get((r["model"], r["setting"]), "?") == r.get("plan"):
-            latest[(r["model"], r["setting"], r["task"])] = r
+def render(out, results, models, settings, tasks, arms, args):
+    stored = common.read_jsonl(results)
+    latest = {(r["model"], r["setting"], r["task"]): r for r in stored
+              if any(belongs(r, arm, args) for arm in arms)}
+    cells = [(key, setting_name(s), t) for key, _ in models for s in settings for t in tasks]
+    common.report_other_results([c for c in cells if c not in latest],
+                                [(r["model"], r["setting"], r["task"]) for r in stored
+                                 if "setting" in r])
 
     def value(key, setting, task):
         row = latest.get((key, setting_name(setting), task))
@@ -202,10 +216,10 @@ def render(out, results, models, settings, tasks, limit, plan_of, begin_token):
              "reduction the plan achieves; whole layers are kept or dropped, so it lands near "
              "the target, not on it.",
              "The scored prompts start with the begin-of-text token if the tokenizer adds one."
-             if begin_token == "tokenizer" else
+             if args.begin_token == "tokenizer" else
              "The scored prompts leave out the begin-of-text token, except for Gemma."]
-    if limit:
-        notes.append(f"Limited to the first {limit} documents per task.")
+    if args.limit:
+        notes.append(f"Limited to the first {args.limit} documents per task.")
     common.write_table(out, "table2", "Table 2: accuracy of CRELAY at 20% and 25% reduction",
                        header, rows, notes)
 
