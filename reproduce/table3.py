@@ -12,6 +12,9 @@ MODEL_ORDER = ["llama3.1-8b", "qwen3-8b", "ministral-8b", "gemma3-4b"]
 ARMS = ["unmodified", "crelay"]
 EVICTIONS = ["none", "h2o", "recent", "snapkv"]
 EVICTION_LABEL = {"none": "None", "h2o": "+H2O", "recent": "+Recent", "snapkv": "+SnapKV"}
+EVICTION_USES = {"h2o": ["keep_ratio", "h2o_recent_share"],
+                 "recent": ["keep_ratio", "recent_sink_blocks"],
+                 "snapkv": ["snapkv_keep_ratio", "snapkv_window"]}
 TASKS = ["niah", "mk"]
 LENGTHS = [2048, 4096, 8192, 16384]
 DEPTHS = [0.1, 0.25, 0.5, 0.75, 0.9]
@@ -80,7 +83,7 @@ def main():
     results = out / "results.jsonl"
     stages = set(args.stage.split(","))
     paths = common.parse_model_paths(args.model_path)
-    models = [common.resolve_model(m, paths) for m in args.models.split(",") if m]
+    models = common.resolve_models(args.models, paths)
     arms = [a for a in args.arms.split(",") if a]
     evictions = [e for e in args.evictions.split(",") if e]
     tasks = [t for t in args.tasks.split(",") if t]
@@ -93,6 +96,8 @@ def main():
         keep_ratio=args.keep_ratio, h2o_recent_share=args.h2o_recent_share,
         recent_sink_blocks=args.recent_sink_blocks,
         snapkv_keep_ratio=args.snapkv_keep_ratio, snapkv_window=args.snapkv_window)
+    settings = {e: " ".join(f"{k}={eviction_settings[k]}" for k in EVICTION_USES.get(e, []))
+                for e in evictions}
 
     setup, calib_jobs = {}, []
     for key, entry in models:
@@ -108,19 +113,21 @@ def main():
             calib_name = f"long_{args.calib_length}x{args.calib_prompts}"
             feature = "final"
             prompts = dict(source="haystack", length=args.calib_length, n=args.calib_prompts)
+        calib_name += common.layers_tag(args.layers)
         name = (f"{calib_name}_t{args.target}"
                 + (f"_p{'-'.join(map(str, protect))}" if protect else ""))
         if args.plan:
-            name = f"imported_t{args.target}"
+            name = common.imported_name(args.plan, args.target)
         proposal_file = out / "calib" / key / f"{calib_name}.json"
         setup[key] = dict(entry=entry, protect=protect, samples=samples, plan_name=name,
                           plan_dir=out / "plans" / key / name, proposal_file=proposal_file)
-        if "crelay" in arms and not args.plan and (args.recalibrate or not proposal_file.exists()):
+        if "calibrate" in stages and "crelay" in arms and not args.plan:
             layers = (common.parse_layers(args.layers) if args.layers
                       else common.default_layers(entry, entry["id"]))
-            calib_jobs.append((f"calibrate_{key}_{calib_name}", "calibrate", dict(
-                model_id=entry["id"], feature=feature, layers=layers,
-                items=[dict(out=str(proposal_file), prompts=prompts)])))
+            if args.recalibrate or not common.read_proposal(proposal_file, entry["id"], layers):
+                calib_jobs.append((f"calibrate_{key}_{calib_name}", "calibrate", dict(
+                    model_id=entry["id"], feature=feature, layers=layers,
+                    items=[dict(out=str(proposal_file), prompts=prompts)])))
 
     if "calibrate" in stages and "crelay" in arms:
         failed = common.run_jobs(calib_jobs, gpus, out)
@@ -138,7 +145,11 @@ def main():
                   f"= {meta['achieved']:.2%}, merged layers {common.format_layers(kept)}, "
                   f"K={[meta['per_layer_k'][i] for i in kept]} -> {s['plan_dir']}")
 
-    cell_key = ["model", "arm", "eviction", "plan", "task", "length", "depth", "samples"]
+    for s in setup.values():
+        s["signature"] = common.served_signature(s["plan_dir"])
+
+    cell_key = ["model", "model_id", "arm", "eviction", "settings", "plan", "signature", "task",
+                "length", "depth", "samples"]
     if "eval" in stages:
         done = set() if args.force else {
             tuple(r[k] for k in cell_key) for r in common.read_jsonl(results)
@@ -146,11 +157,13 @@ def main():
         jobs = []
         for key, s in setup.items():
             for arm in arms:
-                if arm == "crelay" and common.load_plan_meta(s["plan_dir"]) is None:
-                    sys.exit(f"no plan at {s['plan_dir']}; run the calibrate stage first")
+                if arm == "crelay":
+                    common.check_plan(s["plan_dir"], s["entry"]["id"])
                 plan_name = s["plan_name"] if arm == "crelay" else None
+                signature = s["signature"] if arm == "crelay" else None
                 for eviction in evictions:
-                    cells = [(key, arm, eviction, plan_name, t, n, d, s["samples"])
+                    cells = [(key, s["entry"]["id"], arm, eviction, settings[eviction], plan_name,
+                              signature, t, n, d, s["samples"])
                              for t in tasks for n in lengths for d in depths]
                     if all(c in done for c in cells):
                         continue
@@ -162,27 +175,41 @@ def main():
                         gpu_memory=args.gpu_memory, results=str(results), key=cell_key,
                         force=args.force,
                         row=dict(model=key, model_id=s["entry"]["id"], arm=arm, eviction=eviction,
-                                 plan=plan_name))))
+                                 settings=settings[eviction], plan=plan_name,
+                                 signature=signature))))
         failed = common.run_jobs(jobs, gpus, out)
         if failed:
             eval_failed = failed
             print(f"[eval] failed jobs: {failed}")
 
     if "table" in stages:
-        render(out, results, setup, evictions, tasks, lengths, depths, args)
+        render(out, results, setup, arms, settings, tasks, lengths, depths, args)
     if eval_failed:
         sys.exit(f"[eval] failed jobs: {eval_failed}")
 
 
-def render(out, results, setup, evictions, tasks, lengths, depths, args):
-    latest = {}
+def render(out, results, setup, arms, settings, tasks, lengths, depths, args):
+    latest, others = {}, set()
     for r in common.read_jsonl(results):
         if "arm" not in r or r["model"] not in setup:
             continue
-        if r["arm"] == "crelay" and r.get("plan") != setup[r["model"]]["plan_name"]:
-            continue
-        latest[(r["model"], r["arm"], r["eviction"], r["task"], r["length"], r["depth"],
-                r["samples"])] = r
+        cell_id = tuple(r[k] for k in ("model", "arm", "eviction", "task", "length", "depth",
+                                       "samples"))
+        s = setup[r["model"]]
+        same = ((r.get("model_id"), r.get("settings"), r["samples"])
+                == (s["entry"]["id"], settings.get(r["eviction"]), s["samples"]))
+        if r["arm"] == "crelay":
+            same = (same and s["signature"] is not None
+                    and (r.get("plan"), r.get("signature")) == (s["plan_name"], s["signature"]))
+        if same:
+            latest[cell_id] = r
+        else:
+            others.add(cell_id[:5])
+    cells = [(key, arm, e, t, n) for key in setup for arm in arms for e in settings for t in tasks
+             for n in lengths]
+    common.report_other_results(
+        [c for c in cells if any((*c, d, setup[c[0]]["samples"]) not in latest for d in depths)],
+        others)
     evicted = {"none": 0.0, "h2o": 1 - args.keep_ratio, "recent": 1 - args.keep_ratio,
                "snapkv": 1 - args.snapkv_keep_ratio}
 
@@ -201,7 +228,7 @@ def render(out, results, setup, evictions, tasks, lengths, depths, args):
               + ["KV reduction (nominal)", "Delta"])
     table = []
     for key, s in setup.items():
-        for i, eviction in enumerate(evictions):
+        for i, eviction in enumerate(settings):
             vals, achieved = {}, None
             for arm, t in groups:
                 for n in lengths:
