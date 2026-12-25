@@ -738,6 +738,17 @@ def engine_overrides(model_id, meta):
     return {}
 
 
+def per_question(samples, metrics):
+    rows = [s for task in sorted(samples) for s in sorted(samples[task], key=lambda s: s["doc_id"])]
+    out = {}
+    for name in metrics:
+        values = [float(s[name]) for s in rows if isinstance(s.get(name), (int, float))]
+        if values and len(values) == len(rows):
+            out[name] = ("".join("1" if v else "0" for v in values) if set(values) <= {0.0, 1.0}
+                         else [round(v, 4) for v in values])
+    return out
+
+
 def worker_lmeval(job):
     from transformers import AutoConfig
     model_id = job["model_id"]
@@ -772,7 +783,13 @@ def worker_lmeval(job):
                    achieved=(meta or {}).get("achieved", 0.0))
         for key in ("acc,none", "acc_norm,none", "f1,none", "em,none"):
             if metrics.get(key) is not None:
-                row[key.split(",")[0]] = float(metrics[key])
+                name = key.split(",")[0]
+                row[name] = float(metrics[key])
+                err = metrics.get(f"{name}_stderr,none")
+                if isinstance(err, (int, float)):
+                    row[f"{name}_stderr"] = float(err)
+        row["per_question"] = per_question(res.get("samples") or {},
+                                           [k for k in ("acc", "acc_norm", "f1", "em") if k in row])
         append_jsonl(job["results"], row)
         print(f"[lmeval] RESULT {task} "
               + " ".join(f"{k}={row[k]:.4f}" for k in ("acc", "acc_norm", "f1", "em") if k in row)
@@ -835,7 +852,8 @@ def worker_longctx(job):
                     raise RuntimeError(f"unknown task {task!r}")
                 t0 = time.time()
                 outs = llm.generate([p for p, _ in pairs], sampling, use_tqdm=False)
-                hits = sum(1 for (_, number), o in zip(pairs, outs) if number in o.outputs[0].text)
+                found = [number in o.outputs[0].text for (_, number), o in zip(pairs, outs)]
+                hits = sum(found)
                 kept = None
                 if selector is not None:
                     n_frozen, frac = selector.selection_stats()
@@ -843,6 +861,7 @@ def worker_longctx(job):
                         raise RuntimeError(f"{policy} requested but no selection was made")
                     frozen_before, kept = n_frozen, round(frac, 4)
                 row.update(n=samples, correct=hits, acc=hits / samples, kept_fraction=kept,
+                           per_question="".join("1" if x else "0" for x in found),
                            achieved=(meta or {}).get("achieved", 0.0),
                            max_prompt_tokens=max(len(o.prompt_token_ids) for o in outs),
                            seconds=round(time.time() - t0, 1))
