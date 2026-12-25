@@ -822,10 +822,26 @@ def _needs_hybrid_kv_disable(model_id: str, per_layer_k) -> bool:
 
 
 def load_frozen_plan(config_path: str, H_kv: int, n_layers: int):
+    import hashlib
     import json
+    import re
     from pathlib import Path
 
-    cfg = json.loads(Path(config_path).read_text())
+    if Path(config_path).is_dir():
+        if (Path(config_path) / "metadata.json").exists():
+            raise ValueError(
+                f"[HM-Load] {config_path} holds cached votes, without a reduction target "
+                f"applied and for every layer that was voted on, so it may differ from the "
+                f"plan that was served; --hm-plan saves a folder that can be served again")
+        saved = {f.name: json.loads(f.read_text()) for f in sorted(Path(config_path).glob("*.json"))
+                 if re.fullmatch(r"(meta|per_layer_k|layer_\d+_out_cluster)\.json", f.name)}
+        cfg = {"per_layer_k": saved.get("per_layer_k.json"), "meta": saved.get("meta.json", {}),
+               "clusters": {name.split("_")[1]: groups for name, groups in saved.items()
+                            if name.endswith("_out_cluster.json")}}
+        raw = json.dumps(cfg, sort_keys=True).encode()
+    else:
+        raw = Path(config_path).read_bytes()
+        cfg = json.loads(raw)
     meta = cfg.get("meta", {})
     per_layer_k = cfg.get("per_layer_k") or meta.get("per_layer_k")
     clusters = cfg.get("clusters") or {}
@@ -843,7 +859,8 @@ def load_frozen_plan(config_path: str, H_kv: int, n_layers: int):
             f"H_kv={H_kv}; this plan belongs to a different model")
 
     name = meta.get("name") or cfg.get("name") or Path(config_path).stem
-    out = Path(".bench_cfg") / f"loaded_{Path(config_path).stem}"
+    out = (Path(".bench_cfg") / f"loaded_{Path(config_path).stem}_"
+                                f"{hashlib.sha256(raw).hexdigest()[:8]}")
     out.mkdir(parents=True, exist_ok=True)
 
     written = 0
@@ -1810,8 +1827,9 @@ def main():
         "--hm-load-config", type=str, default=None,
         help="Serve a saved plan instead of re-deriving one: a JSON file with "
              "per_layer_k (one K per layer), clusters (layer index -> list of "
-             "KV-head groups) and an optional meta block. Re-running "
-             "calibration can produce a different partition. "
+             "KV-head groups) and an optional meta block, or the folder that "
+             "--hm-plan saved. Re-running calibration can produce a different "
+             "partition. "
              "Takes precedence over --hm-plan and --hm-dynamic.")
     parser.add_argument("--hm-dynamic", action="store_true")
     parser.add_argument("--hm-dynamic-prompts", type=int, default=3)
