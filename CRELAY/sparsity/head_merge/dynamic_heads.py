@@ -441,7 +441,9 @@ def create_config_from_task(
     methods: List[str] = None,
 ) -> Tuple[List[int], Dict[int, List[List[int]]], AutoModelForCausalLM, AutoTokenizer]:
     from transformers import AutoConfig
+    from .refit import check_served_plan
     from .utils import resolve_calibration_dtype
+    check_served_plan(model_id)
     torch_dtype = resolve_calibration_dtype(
         AutoConfig.from_pretrained(model_id, trust_remote_code=True),
         requested=dtype)
