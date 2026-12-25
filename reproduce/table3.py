@@ -58,6 +58,7 @@ def parse_args():
     ap.add_argument("--plan", default=None,
                     help="serve this merge plan (a plan directory or a plan JSON) as the CRELAY "
                          "arm instead of calibrating; needs exactly one model")
+    common.add_plan_options(ap)
     ap.add_argument("--keep-ratio", type=float, default=0.75,
                     help="fraction of prompt tokens H2O and Recent keep")
     ap.add_argument("--h2o-recent-share", type=float, default=0.5,
@@ -77,6 +78,7 @@ def parse_args():
 
 def main():
     args = parse_args()
+    common.check_plan_options(args)
     out = pathlib.Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     eval_failed = []
@@ -116,12 +118,26 @@ def main():
         calib_name += common.layers_tag(args.layers)
         name = (f"{calib_name}_t{args.target}"
                 + (f"_p{'-'.join(map(str, protect))}" if protect else ""))
+        proposal_file, method = out / "calib" / key / f"{calib_name}.json", "median"
+        ready = False
         if args.plan:
             name = common.imported_name(args.plan, args.target)
-        proposal_file = out / "calib" / key / f"{calib_name}.json"
+        elif args.layer_choice == "measured":
+            measured, proposal_file, ready, item = common.measured_calibration(
+                out, key, entry, args, protect, args.target / 100.0)
+            name, method = f"{measured}_t{args.target}", "measured"
         setup[key] = dict(entry=entry, protect=protect, samples=samples, plan_name=name,
-                          plan_dir=out / "plans" / key / name, proposal_file=proposal_file)
-        if "calibrate" in stages and "crelay" in arms and not args.plan:
+                          plan_dir=out / "plans" / key / name, proposal_file=proposal_file,
+                          method=method)
+        if args.refit:
+            setup[key]["plan_name"] = common.refit_name(name, args.calib_text)
+            setup[key]["weights"] = out / "refit" / key / setup[key]["plan_name"]
+        if "calibrate" not in stages or "crelay" not in arms or args.plan or ready:
+            continue
+        if method == "measured":
+            calib_jobs.append((f"calibrate_{key}_measured", "calibrate", dict(
+                model_id=entry["id"], feature="measured", items=[item])))
+        else:
             layers = (common.parse_layers(args.layers) if args.layers
                       else common.default_layers(entry, entry["id"]))
             if args.recalibrate or not common.read_proposal(proposal_file, entry["id"], layers):
@@ -135,15 +151,17 @@ def main():
             sys.exit(f"calibration failed: {failed}")
         for key, s in setup.items():
             if args.plan:
+                proposal = {}
                 meta = common.import_plan(args.plan, s["plan_dir"], s["entry"]["id"])
             else:
                 proposal = json.loads(s["proposal_file"].read_text())
                 meta = common.build_plan(proposal, args.target / 100.0, s["plan_dir"],
-                                         protect=s["protect"])
+                                         method=s["method"], protect=s["protect"])
             kept = [i for i, k in enumerate(meta["per_layer_k"]) if k < meta["H_kv"]]
             print(f"[plan] {key} {args.target}%: removed {meta['removed']}/{meta['total']} KV heads "
                   f"= {meta['achieved']:.2%}, merged layers {common.format_layers(kept)}, "
                   f"K={[meta['per_layer_k'][i] for i in kept]} -> {s['plan_dir']}")
+            common.report_search_check(proposal, meta)
 
     for s in setup.values():
         s["signature"] = common.served_signature(s["plan_dir"])
@@ -154,7 +172,7 @@ def main():
         done = set() if args.force else {
             tuple(r[k] for k in cell_key) for r in common.read_jsonl(results)
             if all(k in r for k in cell_key)}
-        jobs = []
+        jobs, refits = [], {}
         for key, s in setup.items():
             for arm in arms:
                 if arm == "crelay":
@@ -167,8 +185,13 @@ def main():
                              for t in tasks for n in lengths for d in depths]
                     if all(c in done for c in cells):
                         continue
+                    weights = s["entry"]["id"]
+                    if arm == "crelay" and "weights" in s:
+                        weights = str(s["weights"])
+                        refits[key] = common.refit_job(key, s["entry"]["id"], s["plan_dir"],
+                                                       s["weights"], args.calib_text)
                     jobs.append((f"eval_{key}_{arm}_{eviction}", "longctx", dict(
-                        model_id=s["entry"]["id"],
+                        model_id=weights,
                         plan=str(s["plan_dir"]) if arm == "crelay" else None,
                         eviction=eviction, eviction_settings=eviction_settings,
                         tasks=tasks, lengths=lengths, depths=depths, samples=s["samples"],
@@ -177,6 +200,10 @@ def main():
                         row=dict(model=key, model_id=s["entry"]["id"], arm=arm, eviction=eviction,
                                  settings=settings[eviction], plan=plan_name,
                                  signature=signature))))
+        failed = common.run_jobs(list(refits.values()), gpus, out)
+        if failed:
+            sys.exit(f"refit failed: {failed}")
+        common.report_refits(job[2]["out"] for job in refits.values())
         failed = common.run_jobs(jobs, gpus, out)
         if failed:
             eval_failed = failed
@@ -220,10 +247,12 @@ def render(out, results, setup, arms, settings, tasks, lengths, depths, args):
         acc = 100.0 * sum(r["correct"] for r in rows) / sum(r["n"] for r in rows)
         return acc, rows[0]["achieved"]
 
+    words, extra = common.variant(args, [s["plan_dir"] for s in setup.values()])
+    merged_label = " ".join(["CRELAY", *words])
     short = lambda n: f"{n // 1024}k" if n % 1024 == 0 else str(n)
     groups = [(arm, t) for arm in ARMS for t in tasks]
     header = (["Model", "Eviction"]
-              + [f"{'Unmod.' if arm == 'unmodified' else 'CRELAY'} {t.upper()} {short(n)}"
+              + [f"{'Unmod.' if arm == 'unmodified' else merged_label} {t.upper()} {short(n)}"
                  for arm, t in groups for n in lengths]
               + ["KV reduction (nominal)", "Delta"])
     table = []
@@ -253,7 +282,8 @@ def render(out, results, setup, arms, settings, tasks, lengths, depths, args):
              "difference CRELAY minus unmodified over the row's cells, in points.",
              "Samples per depth: " + ", ".join(f"{s['entry']['label']} {s['samples']}"
                                               for s in setup.values()) + "."]
-    common.write_table(out, "table3",
+    notes += extra
+    common.write_table(out, "_".join(["table3", *words]),
                        f"Table 3: long-context accuracy, unmodified vs CRELAY-{args.target}%",
                        header, table, notes)
 
