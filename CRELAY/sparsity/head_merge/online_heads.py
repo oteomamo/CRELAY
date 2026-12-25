@@ -1373,6 +1373,9 @@ if __name__ == "__main__":
 
     args = ap.parse_args()
 
+    from CRELAY.sparsity.head_merge.refit import check_served_plan
+    check_served_plan(args.model_id)
+
     if args.test_cache_reduction:
         print("\n" + "="*80)
         print("TESTING KV CACHE MEMORY REDUCTION")
