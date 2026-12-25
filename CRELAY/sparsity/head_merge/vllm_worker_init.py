@@ -1023,7 +1023,7 @@ def patch_vllm_for_head_merge():
             if p is None or p.device.type != "cuda":
                 return out
             self._hm_W = _make_avg_matrix(self._hm_clusters, self._hm_K,
-                                          self._hm_H_kv, p.device, p.dtype,
+                                          self._hm_H_kv, p.device, self.attn.dtype,
                                           self._hm_layer)
             if _HM_ROUTING_ENABLED:
                 from .hm_attention_patch import (attach_routing,
