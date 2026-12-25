@@ -1308,6 +1308,7 @@ def run_vllm_with_hm(
             temperature=temperature,
             top_p=top_p,
             max_tokens=max_new,
+            ignore_eos=True,
         ))
 
     print(f"[vLLM] Generating outputs...")
