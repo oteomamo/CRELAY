@@ -154,6 +154,9 @@ def parse_model_paths(items):
 
 def model_shape(model_id):
     from transformers import AutoConfig
+    folder = pathlib.Path(model_id)
+    if folder.is_dir() and not (folder / "config.json").is_file():
+        raise OSError(f"{model_id} has no config.json")
     cfg = AutoConfig.from_pretrained(model_id)
     cfg = getattr(cfg, "text_config", cfg)
     h_q = int(cfg.num_attention_heads)
@@ -294,6 +297,9 @@ def build_plan(proposal, target, out_dir, method="median", protect=()):
 
 def import_plan(source, out_dir, model_id):
     source, out_dir = pathlib.Path(source), pathlib.Path(out_dir)
+    if (source / "metadata.json").exists():
+        sys.exit(f"--plan: {source} holds cached votes, without a reduction target applied and for "
+                 f"every layer that was voted on, so it may differ from the plan that was served")
     h_q, h_kv, n_layers = model_shape(model_id)
     if source.is_dir():
         meta = json.loads((source / "meta.json").read_text()) if (source / "meta.json").exists() else {}
