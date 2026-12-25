@@ -490,12 +490,14 @@ def generate_dynamic_config(
     import torch
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
     from CRELAY.sparsity.head_merge.dynamic_heads import generate_dynamic_config as gen_config
-    from CRELAY.sparsity.head_merge.dynamic_heads import require_feature_cluster_mode
+    from CRELAY.sparsity.head_merge.dynamic_heads import (check_vote_settings,
+                                                          require_feature_cluster_mode)
     from CRELAY.sparsity.head_merge.online_heads import parse_layers_spec
     from CRELAY.sparsity.head_merge.utils import (resolve_calibration_dtype,
                                                   resolve_calibration_placement)
 
     require_feature_cluster_mode()
+    check_vote_settings(strategy, methods)
 
     print(f"\n{'='*80}")
     print("PHASE 1: HEAD-MERGE CONFIGURATION (WITH CACHING)")
@@ -1473,7 +1475,8 @@ def run_vllm_with_hm(
         "output_tokens": total_output_tokens,
         "total_tokens": total_input_tokens_original + total_output_tokens,
         "output_throughput_tokens_per_s": throughput,
-        "head_merge_applied": per_layer_k is not None,
+        "head_merge_applied": bool(per_layer_k and H_kv
+                                   and any(k < H_kv for k in per_layer_k)),
         "token_sparsity_in_engine": bool(token_sparsity_config
                                          and token_sparsity_config.gpu_token_ratio < 1.0
                                          and not systematic_failure),
@@ -2125,6 +2128,16 @@ def main():
     else:
         print("[HM-Config] Head-Merge disabled (--hm-enable not set)")
 
+    if args.hm_enable and not any(k < H_kv for k in per_layer_k or []):
+        if not (args.hm_plan and not args.hm_load_config
+                and args.hm_backoff_exhausted == "ship_none"):
+            print("[HM-Config] ERROR: the plan merges no layer; refusing to serve the unmerged "
+                  "model as a merged run")
+            sys.exit(1)
+        print("[HM-Config] WARNING: no plan passed the acceptance test; serving the unmerged "
+              "model, as --hm-backoff-exhausted ship_none asks")
+        per_layer_k, offline_dir = None, None
+
     print("\n" + "="*80); print("CLEANUP BEFORE VLLM"); print("="*80)
     print("[Cleanup] Releasing any cached GPU memory...")
     gc.collect()
@@ -2238,7 +2251,7 @@ def main():
 
     final_out: Dict[str, Any] = {
         "n_completed": len(requests),
-        "head_merge_applied": bool(args.hm_enable and per_layer_k),
+        "head_merge_applied": bool(per_layer_k and any(k < H_kv for k in per_layer_k)),
         "hm_stats": hm_stats,
         "evaluation": eval_results or evaluation_result,
         "throughput": throughput_result,
