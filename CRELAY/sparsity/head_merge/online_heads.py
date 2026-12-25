@@ -12,6 +12,7 @@ import os
 import json
 import time
 
+from contextlib import nullcontext
 from typing import List, Optional, Tuple, Dict
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from sklearn.cluster import KMeans
@@ -895,6 +896,12 @@ def compute_clusters(scores, k: int, blocks: int = 1,
     return clusters
 
 
+def _weight_merge_is_exact(attn_module) -> bool:
+    return (getattr(attn_module, "k_norm", None) is None
+            and getattr(attn_module.k_proj, "bias", None) is None
+            and getattr(attn_module.v_proj, "bias", None) is None)
+
+
 def evaluate_perplexity(
     model, tokenizer, prompts, device, layer_idx, clusters,
     dtype: Optional[torch.dtype] = None, max_length: Optional[int] = None
@@ -909,6 +916,7 @@ def evaluate_perplexity(
     cfg = getattr(model, "config", None)
 
     attn_module = None
+    merged = nullcontext()
     try:
         if layer_idx is not None and clusters is not None:
             attn_blocks = _utils_get_attention_modules(model)
@@ -916,10 +924,14 @@ def evaluate_perplexity(
                 raise IndexError(f"Layer index {layer_idx} out of range for {len(attn_blocks)} attention blocks.")
             attn_module = attn_blocks[layer_idx]
 
-            snap = _snapshot_attn(attn_module)
-            _merge_heads_in_attn(attn_module, cfg, clusters)
+            if _weight_merge_is_exact(attn_module):
+                snap = _snapshot_attn(attn_module)
+                _merge_heads_in_attn(attn_module, cfg, clusters)
+            else:
+                from .acceptance import MergeSimulator
+                merged = MergeSimulator(model, {layer_idx: clusters}).applied()
 
-        with torch.inference_mode():
+        with merged, torch.inference_mode():
             autocast_dtype = dtype or getattr(model, "dtype", torch.float16)
             for prompt in prompts:
                 enc = _encode_cached(tokenizer, prompt, device, max_length=max_length)
