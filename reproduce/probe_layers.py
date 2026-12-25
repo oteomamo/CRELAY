@@ -14,9 +14,9 @@ DEPTHS = [0.1, 0.25, 0.5, 0.75, 0.9]
 
 def parse_args():
     ap = argparse.ArgumentParser(
-        description="Restore-one-layer retrieval probe: merge every eligible layer at its voted K, then "
-                    "restore one layer at a time. A layer is critical when restoring it alone brings back "
-                    "the answers that merging all of them loses.")
+        description="Restore-one-layer retrieval probe: merge every layer the calibration proposes, at its "
+                    "K, then restore one layer at a time. A layer is critical when restoring it alone "
+                    "brings back the answers that merging all of them loses.")
     ap.add_argument("proposal", help="calibration JSON of a table script (OUT/calib/MODEL/NAME.json)")
     ap.add_argument("--length", type=int, default=4096, help="prompt length in tokens")
     ap.add_argument("--samples", type=int, default=1, help="prompts per depth and task")
@@ -59,15 +59,18 @@ def main():
     import torch
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
     from CRELAY.sparsity.head_merge.acceptance import MergeSimulator
+    from CRELAY.sparsity.head_merge.refit import check_served_plan
     from CRELAY.sparsity.head_merge.utils import resolve_calibration_dtype
 
     prop = json.loads(pathlib.Path(args.proposal).read_text())
     model_id, h_kv = args.model_path or prop["model_id"], prop["H_kv"]
-    if "median" not in prop["K"]:
+    check_served_plan(model_id)
+    vote = "measured" if "order" in prop else "median"
+    if vote not in prop["K"]:
         sys.exit(f"{args.proposal} holds only the votes {', '.join(prop['K'])}; the probe needs "
                  f"the median too: run the calibration with --methods {','.join(prop['K'])},median")
-    clusters = {li: prop["clusters"][str(li)][str(k)] for li in prop["layers"]
-                for k in [prop["K"]["median"][str(li)]] if k < h_kv}
+    ks = prop["K"][vote]
+    clusters = {int(li): prop["clusters"][li][str(k)] for li, k in ks.items() if k < h_kv}
     if not clusters:
         sys.exit("the calibration votes to merge no layer; nothing to probe")
     tok = AutoTokenizer.from_pretrained(model_id)
