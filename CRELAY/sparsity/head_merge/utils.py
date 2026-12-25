@@ -201,6 +201,13 @@ def _count_layers_from_model(model) -> Optional[int]:
 
 
 def get_attention_modules(model) -> List[Any]:
+    layers = get_transformer_layers(model)
+    if layers is not None:
+        attns = [getattr(layer, "self_attn", None) for layer in layers]
+        if attns and all(hasattr(a, "q_proj") and hasattr(a, "k_proj")
+                         and hasattr(a, "v_proj") for a in attns):
+            return attns
+
     attns = []
     for name, m in model.named_modules():
         if hasattr(m, "q_proj") and hasattr(m, "k_proj") and hasattr(m, "v_proj"):
