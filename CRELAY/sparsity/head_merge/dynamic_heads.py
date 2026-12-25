@@ -1,4 +1,5 @@
 import os
+import re
 import numpy as np
 from typing import List, Dict, Optional, Tuple
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -10,6 +11,10 @@ from .online_heads import (
     collect_attention_scores_batch,
     collect_attention_scores_postrope,
 )
+
+
+STRATEGIES = ("median_k", "median_k_lower", "highest_k", "highest_mean_k", "median_k_conservative",
+              "min_delta_ppl", "per_method_min_ppl", "median_k_ppl")
 
 
 def extract_fewshot_prompts_from_task(
@@ -135,11 +140,7 @@ def generate_dynamic_config(
     if methods is None:
         methods = ["elbow", "silhouette", "sim"]
 
-    from .feature_vote import VALID_METHODS
-    valid_methods = set(VALID_METHODS)
-    methods = [m.lower() for m in methods if m.lower() in valid_methods]
-    if not methods:
-        raise ValueError(f"No valid methods specified. Valid options: {valid_methods}")
+    methods = check_vote_settings(selection_strategy, methods)
 
     model.eval()
 
@@ -329,6 +330,19 @@ def generate_dynamic_config(
     return per_layer_k, per_layer_clusters
 
 
+def check_vote_settings(strategy, methods):
+    from .feature_vote import VALID_METHODS
+    if strategy not in STRATEGIES and not re.fullmatch(r"percentile_k:\d+(\.\d+)?", strategy):
+        raise ValueError(f"Unknown selection strategy {strategy!r}. Valid options: "
+                         f"{', '.join(STRATEGIES)}, percentile_k:<number>")
+    names = [m.strip().lower() for m in methods if m.strip()]
+    unknown = [m for m in names if m not in VALID_METHODS]
+    if unknown or not names:
+        raise ValueError(f"Unknown vote methods {unknown or methods}. Valid options: "
+                         f"{', '.join(VALID_METHODS)}")
+    return names
+
+
 def _select_k_other(strategy, ballot, H_kv, li, prompts, baselines, model,
                     tokenizer, device, max_length, row_fn, standardize,
                     raw_rows):
@@ -366,7 +380,7 @@ def _select_k_other(strategy, ballot, H_kv, li, prompts, baselines, model,
                                 model, tokenizer, device, max_length, row_fn,
                                 standardize, raw_rows)
 
-    return H_kv
+    raise ValueError(f"Unknown selection strategy {strategy!r}")
 
 
 def _select_k_by_ppl(strategy, ballot, H_kv, li, prompts, baselines, model,
