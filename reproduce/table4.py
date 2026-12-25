@@ -60,6 +60,12 @@ def task_limit(task, args):
     return min(limits) if limits else None
 
 
+def belongs(row, by_model, args):
+    return ("signature" in row and "setting" not in row and row["model"] in by_model
+            and row.get("model_id") == by_model[row["model"]]["id"]
+            and row.get("max_model_len", 4096) == args.max_model_len)
+
+
 def main():
     args = parse_args()
     out = pathlib.Path(args.out).resolve()
@@ -68,7 +74,7 @@ def main():
     results = out / "results.jsonl"
     stages = set(args.stage.split(","))
     paths = common.parse_model_paths(args.model_path)
-    models = [common.resolve_model(m, paths) for m in args.models.split(",") if m]
+    models = common.resolve_models(args.models, paths)
     tasks = [t for t in args.tasks.split(",") if t]
     requested = [m for m in args.methods.split(",") if m]
     methods = [m for m in requested if m != "base"]
@@ -81,27 +87,39 @@ def main():
     protect = {key: (common.parse_int_list(args.protect) if args.protect is not None
                      else PROTECT.get(key, [])) for key, _ in models}
 
-    def proposal_file(key, task, run):
-        return out / "calib" / key / f"{task}_run{run}.json"
+    def eligible(entry):
+        if args.layers:
+            return common.parse_layers(args.layers)
+        try:
+            return common.default_layers(entry, entry["id"])
+        except (OSError, ValueError):
+            if "calibrate" in stages and methods:
+                raise
+            return None
 
-    def has_methods(path):
-        if not path.exists():
-            return False
-        return all(m in json.loads(path.read_text())["K"] for m in methods)
+    tag = common.layers_tag(args.layers)
+    pool = {key: eligible(entry) for key, entry in models}
+
+    def proposal_file(key, task, run):
+        return out / "calib" / key / f"{task}_run{run}{tag}.json"
+
+    def read_votes(key, entry, path):
+        votes = common.read_proposal(path, entry["id"], pool[key])
+        return votes if (votes and votes["prompts"].get("n", args.calib_prompts) == args.calib_prompts
+                         and (pool[key] or votes["layers"] == common.deepest_layers(votes["n_layers"]))
+                         and all(m in votes["K"] for m in methods)) else None
 
     if "calibrate" in stages and methods:
         jobs = []
         for key, entry in models:
-            layers = (common.parse_layers(args.layers) if args.layers
-                      else common.default_layers(entry, entry["id"]))
             todo = [(t, r) for r in runs for t in tasks
-                    if args.recalibrate or not has_methods(proposal_file(key, t, r))]
+                    if args.recalibrate or not read_votes(key, entry, proposal_file(key, t, r))]
             for i in range(len(gpus)):
                 chunk = todo[i::len(gpus)]
                 if not chunk:
                     continue
                 jobs.append((f"calibrate_{key}_{i}", "calibrate", dict(
-                    model_id=entry["id"], feature="final", layers=layers, methods=methods,
+                    model_id=entry["id"], feature="final", layers=pool[key], methods=methods,
                     attention_mask=True,
                     items=[dict(out=str(proposal_file(key, t, r)),
                                 prompts=dict(source="task", task=t, n=args.calib_prompts,
@@ -110,17 +128,17 @@ def main():
         if failed:
             sys.exit(f"calibration failed: {failed}")
 
-    plans = []
+    plans, absent = [], 0
     for key, entry in models:
         for t in tasks:
             for r in runs:
-                path = proposal_file(key, t, r)
-                if not has_methods(path):
+                proposal = read_votes(key, entry, proposal_file(key, t, r))
+                if proposal is None:
+                    absent += 1
                     continue
-                proposal = json.loads(path.read_text())
                 for m in methods:
                     for tgt in targets:
-                        plan_dir = out / "plans" / key / t / f"run{r}" / f"{m}_t{tgt}"
+                        plan_dir = out / "plans" / key / t / f"run{r}{tag}" / f"{m}_t{tgt}"
                         meta = common.build_plan(proposal, tgt / 100.0, plan_dir, method=m,
                                                  protect=protect[key])
                         plans.append(dict(
@@ -134,9 +152,14 @@ def main():
               f"{len({(p['model'], p['task'], p['signature']) for p in plans if p['ok']})} distinct")
 
     if "eval" in stages:
-        done = set() if args.force else {
-            (r["model"], r["task"], r["signature"], r.get("limit")) for r in common.read_jsonl(results)}
+        if methods and absent:
+            print(f"[eval] {absent} of {len(models) * len(tasks) * len(runs)} calibrations have no "
+                  f"votes for these models and settings, so their plans are not measured; run the "
+                  f"calibrate stage")
         by_model = dict(models)
+        done = set() if args.force else {
+            (r["model"], r["task"], r["signature"], r.get("limit"))
+            for r in common.read_jsonl(results) if belongs(r, by_model, args)}
         jobs, queued = [], set()
         if "base" in requested:
             for key, entry in models:
@@ -147,7 +170,8 @@ def main():
                         task_limits={t: task_limit(t, args) for t in todo},
                         batch_size=args.batch_size, gpu_memory=args.gpu_memory,
                         max_model_len=args.max_model_len, results=str(results),
-                        row=dict(model=key, model_id=entry["id"], signature="base"))))
+                        row=dict(model=key, model_id=entry["id"], signature="base",
+                                 max_model_len=args.max_model_len))))
         for p in plans:
             limit = task_limit(p["task"], args)
             ident = (p["model"], p["task"], p["signature"], limit)
@@ -161,7 +185,7 @@ def main():
                 batch_size=args.batch_size, gpu_memory=args.gpu_memory,
                 max_model_len=args.max_model_len, results=str(results),
                 row=dict(model=p["model"], model_id=by_model[p["model"]]["id"],
-                         signature=p["signature"]))))
+                         signature=p["signature"], max_model_len=args.max_model_len))))
         jobs.sort(key=lambda j: -j[0])
         failed = common.run_jobs([j[1:] for j in jobs], gpus, out)
         if failed:
@@ -175,9 +199,18 @@ def main():
 
 
 def render(out, results, models, tasks, requested, targets, runs, plans, args):
-    latest = {}
+    by_model = dict(models)
+    latest, others, empty = {}, set(), 0
+    wanted = ({(p["model"], p["task"], p["signature"]) for p in plans}
+              | {(key, t, "base") for key in by_model for t in tasks})
     for r in common.read_jsonl(results):
-        latest[(r["model"], r["task"], r["signature"], r.get("limit"))] = r
+        mine = belongs(r, by_model, args)
+        if mine:
+            latest[(r["model"], r["task"], r["signature"], r.get("limit"))] = r
+        if ("signature" in r and "setting" not in r
+                and not (mine and r.get("limit") == task_limit(r["task"], args)
+                         and (r["model"], r["task"], r["signature"]) in wanted)):
+            others.add((r["model"], r["task"]))
 
     def score(key, task, signature):
         row = latest.get((key, task, signature, task_limit(task, args)))
@@ -192,6 +225,7 @@ def render(out, results, models, tasks, requested, targets, runs, plans, args):
         first = True
         if "base" in requested:
             cells = [score(key, t, "base") for t in tasks]
+            empty += sum(c is None and (key, t) in others for c, t in zip(cells, tasks))
             table.append([entry["label"], "Base"]
                          + [f"{common.half_up(c):.1f}" if c is not None else "--" for c in cells])
             first = False
@@ -206,7 +240,7 @@ def render(out, results, models, tasks, requested, targets, runs, plans, args):
                     vals = [(score(key, t, p["signature"]), p["achieved"]) for p in reached]
                     vals = [(v, a) for v, a in vals if v is not None]
                     mean = std = ach = ""
-                    if not mine or len(reached) * 2 < len(mine):
+                    if len(reached) * 2 < len(mine):
                         parts.append("N/A")
                     elif not vals:
                         parts.append("--")
@@ -221,6 +255,7 @@ def render(out, results, models, tasks, requested, targets, runs, plans, args):
                     detail.append([key, t, m, tgt, mean, std, len(reached), len(mine), ach,
                                    ";".join(f"{v:.2f}" for v, _ in vals)])
                 cells.append(" / ".join(parts))
+                empty += "--" in parts and (key, t) in others
             table.append([entry["label"] if first else "", ROW[m]] + cells)
             first = False
     notes = [f"Cells are {' / '.join(f'{t}%' for t in targets)} targets: the mean over "
@@ -232,6 +267,10 @@ def render(out, results, models, tasks, requested, targets, runs, plans, args):
         notes.append("* some runs missed the target; the mean covers the others.")
     if args.limit:
         notes.append(f"Limited to the first {args.limit} documents per task.")
+    if empty:
+        print(f"[table] {empty} empty cell(s): there are stored results under these model names "
+              f"and tasks, but none that fits the model, the votes now stored and the settings of "
+              f"this command; a run of all stages fills the cells")
     common.write_table(out, "table4", "Table 4: single-method vs aggregated K selection",
                        header, table, notes)
     with open(out / "table4_cells.csv", "w") as f:
