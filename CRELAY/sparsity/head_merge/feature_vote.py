@@ -276,7 +276,12 @@ def cast_ballot(rows: Sequence[np.ndarray], eff_max_k: int, H_kv: int,
     taus: List[float] = []
     tau_src = "n/a"
     if "sim" in policy.methods and voting:
-        pool = np.mean(np.stack([mats[i] for i in voting], axis=0), axis=0)
+        pool = None
+        if policy.sim_adaptive or policy.sim_guard:
+            if len({mats[i].shape[1] for i in voting}) > 1:
+                raise ValueError("adaptive SIM thresholds need features of equal length; use prompts of "
+                                 "equal length, or set CRELAY_HM_SIM_ADAPTIVE=0 and CRELAY_HM_SIM_GUARD=0")
+            pool = np.mean(np.stack([mats[i] for i in voting], axis=0), axis=0)
         taus, tau_src = resolve_sim_thresholds(
             pool, fixed=policy.sim_taus, adaptive=policy.sim_adaptive,
             percentiles=policy.sim_percentiles, guard=policy.sim_guard)
