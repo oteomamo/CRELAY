@@ -121,6 +121,11 @@ def half_up(value, digits=1):
     return math.copysign(math.floor(abs(value) * q + 0.5) / q, value)
 
 
+def absolute(path):
+    folder = pathlib.Path(path)
+    return str(folder.resolve()) if folder.exists() or path.startswith(("/", ".")) else path
+
+
 def resolve_model(name, overrides=None):
     overrides = overrides or {}
     wanted = name.rstrip("/").lower()
@@ -130,8 +135,18 @@ def resolve_model(name, overrides=None):
         if name in overrides:
             entry["id"] = overrides[name]
         return name, entry
-    key = name.rstrip("/").split("/")[-1].lower()
-    return key, dict(id=name, label=name.rstrip("/").split("/")[-1], layers=None)
+    label = name.rstrip("/").split("/")[-1]
+    return label.lower(), dict(id=absolute(name), label=label, layers=None)
+
+
+def resolve_models(names, overrides=None):
+    models = [resolve_model(m, overrides) for m in names.split(",") if m]
+    keys = [key for key, _ in models]
+    twice = sorted({k for k in keys if keys.count(k) > 1})
+    if twice:
+        sys.exit(f"--models: two entries are called {', '.join(twice)}; run them one by one, each "
+                 f"with its own --out")
+    return models
 
 
 def is_gemma(model_id):
@@ -148,7 +163,7 @@ def parse_model_paths(items):
         key, sep, path = item.partition("=")
         if not sep or key not in MODELS:
             sys.exit(f"--model-path wants KEY=PATH with KEY in {sorted(MODELS)}; got {item!r}")
-        out[key] = str(pathlib.Path(path).resolve()) if pathlib.Path(path).exists() else path
+        out[key] = absolute(path)
     return out
 
 
@@ -164,11 +179,36 @@ def model_shape(model_id):
     return h_q, h_kv, int(cfg.num_hidden_layers)
 
 
+def deepest_layers(n_layers):
+    return list(range(math.ceil(0.6 * n_layers), n_layers))
+
+
 def default_layers(entry, model_id):
     if entry.get("layers"):
         return parse_layers(entry["layers"])
-    n_layers = model_shape(model_id)[2]
-    return list(range(math.ceil(0.6 * n_layers), n_layers))
+    return deepest_layers(model_shape(model_id)[2])
+
+
+def layers_tag(layers):
+    return f"_layers{format_layers(parse_layers(layers)).replace(',', '+')}" if layers else ""
+
+
+def imported_name(plan, target):
+    path = pathlib.Path(plan)
+    if not path.exists():
+        sys.exit(f"--plan: no file or folder {plan}; its content names the plan's results")
+    files = sorted(path.glob("*.json")) if path.is_dir() else [path]
+    digest = hashlib.sha256(b"".join(f.read_bytes() for f in files)).hexdigest()
+    return f"imported_{digest[:8]}_t{target}"
+
+
+def read_proposal(path, model_id, layers=None):
+    if not path.exists():
+        return None
+    saved = json.loads(path.read_text())
+    if saved["model_id"] != model_id or (layers and saved["layers"] != sorted(layers)):
+        return None
+    return saved
 
 
 def visible_gpus(spec=None):
@@ -191,6 +231,13 @@ def text_table(header, rows):
     line = lambda r: "| " + " | ".join(c.ljust(w) for c, w in zip(r, width)) + " |"
     return "\n".join([line(table[0]), "|" + "|".join("-" * (w + 2) for w in width) + "|"]
                      + [line(r) for r in table[1:]])
+
+
+def report_other_results(empty, stored):
+    others = len(set(empty) & set(stored))
+    if others:
+        print(f"[table] {others} empty cell(s) have stored results, but of another model, plan or "
+              f"setting, or without a record of them; those are not shown")
 
 
 def write_table(out_dir, name, title, header, rows, notes=()):
@@ -337,12 +384,26 @@ def load_plan_meta(plan_dir):
     return json.loads(f.read_text()) if f.exists() else None
 
 
+def check_plan(plan_dir, model_id):
+    meta = load_plan_meta(plan_dir)
+    if meta is None:
+        sys.exit(f"no plan at {plan_dir}; run the calibrate stage first")
+    if meta["model"] != model_id:
+        sys.exit(f"the plan at {plan_dir} was made for {meta['model']}; run the calibrate stage "
+                 f"for {model_id}")
+
+
 def plan_signature(meta, plan_dir):
     plan_dir = pathlib.Path(plan_dir)
     clusters = {li: json.loads((plan_dir / f"layer_{li}_out_cluster.json").read_text())
                 for li, k in enumerate(meta["per_layer_k"]) if k < meta["H_kv"]}
     blob = json.dumps([meta["model"], meta["per_layer_k"], clusters], sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def served_signature(plan_dir):
+    meta = load_plan_meta(plan_dir) if plan_dir is not None else None
+    return plan_signature(meta, plan_dir) if meta else None
 
 
 def task_prompts(task):
@@ -712,13 +773,16 @@ def _require_engine_env():
                            "and verified in this process")
 
 
-def activate_plan(model_id, plan_dir):
+def activate_plan(model_id, plan_dir, signature=None):
     _require_engine_env()
     if not plan_dir:
         return None
     meta = load_plan_meta(plan_dir)
     if meta is None:
         raise RuntimeError(f"{plan_dir} has no meta.json")
+    if signature and plan_signature(meta, plan_dir) != signature:
+        raise RuntimeError(f"{plan_dir} changed after this job was planned; another command writes "
+                           f"to the same --out. Run this one again, alone or with its own --out")
     if not any(int(k) < int(meta["H_kv"]) for k in meta["per_layer_k"]):
         raise RuntimeError(f"{plan_dir}: the plan merges no layer; refusing to report it "
                            f"as a merged arm")
@@ -766,7 +830,7 @@ def per_question(samples, metrics):
 def worker_lmeval(job):
     from transformers import AutoConfig
     model_id = job["model_id"]
-    meta = activate_plan(model_id, job.get("plan"))
+    meta = activate_plan(model_id, job.get("plan"), job["row"].get("signature"))
     quantized = getattr(AutoConfig.from_pretrained(model_id), "quantization_config", None)
     batch = int(job.get("batch_size", 16))
     kw = dict(pretrained=model_id, dtype="auto" if quantized else "bfloat16", enforce_eager=True,
@@ -816,7 +880,7 @@ def worker_lmeval(job):
 
 def worker_longctx(job):
     model_id = job["model_id"]
-    meta = activate_plan(model_id, job.get("plan"))
+    meta = activate_plan(model_id, job.get("plan"), job["row"].get("signature"))
     policy = job.get("eviction") or "none"
     selector = None
     if policy != "none":
