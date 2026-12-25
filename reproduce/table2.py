@@ -44,6 +44,7 @@ def parse_args():
     ap.add_argument("--plan", default=None,
                     help="serve this merge plan (a plan directory or a plan JSON) instead of "
                          "calibrating; needs exactly one model and one merged setting")
+    common.add_plan_options(ap)
     ap.add_argument("--limit", type=int, default=None, help="documents per task (default: all)")
     ap.add_argument("--begin-token", choices=["gemma-only", "tokenizer"], default="gemma-only",
                     help="gemma-only: of the scored prompts only Gemma's start with the "
@@ -77,6 +78,7 @@ def belongs(row, arm, args):
 
 def main():
     args = parse_args()
+    common.check_plan_options(args)
     out = pathlib.Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     eval_failed = []
@@ -105,6 +107,7 @@ def main():
     for key, entry in models:
         layers = common.parse_layers(args.layers) if args.layers else None
         proposal_file = out / "calib" / key / f"{calib_name}.json"
+        searches = {}
         for s in settings:
             if s == "baseline":
                 arms.append(dict(key=key, entry=entry, setting=s, plan_dir=None))
@@ -112,11 +115,27 @@ def main():
             protect = (common.parse_int_list(args.protect) if args.protect is not None
                        else PROTECT.get(key, {}).get(s, []))
             name = f"{calib_name}_t{s}" + (f"_p{'-'.join(map(str, protect))}" if protect else "")
+            method, votes = "median", proposal_file
             if args.plan:
                 name = common.imported_name(args.plan, s)
-            arms.append(dict(key=key, entry=entry, setting=s, protect=protect, plan_name=name,
-                             plan_dir=out / "plans" / key / name, proposal_file=proposal_file))
-        if "calibrate" in stages and merged and not args.plan:
+            elif args.layer_choice == "measured":
+                measured, votes, ready, item = common.measured_calibration(
+                    out, key, entry, args, protect, s / 100.0)
+                name, method = f"{measured}_t{s}", "measured"
+                if not ready and (votes not in searches
+                                  or searches[votes]["target"] < item["target"]):
+                    searches[votes] = item
+            arm = dict(key=key, entry=entry, setting=s, protect=protect, plan_name=name,
+                       plan_dir=out / "plans" / key / name, proposal_file=votes, method=method)
+            if args.refit:
+                arm["plan_name"] = common.refit_name(name, args.calib_text)
+                arm["weights"] = out / "refit" / key / arm["plan_name"]
+            arms.append(arm)
+        if searches:
+            calib_jobs.append((f"calibrate_{key}_measured", "calibrate", dict(
+                model_id=entry["id"], feature="measured", items=list(searches.values()))))
+        elif ("calibrate" in stages and merged and not args.plan
+              and args.layer_choice == "deepest"):
             layers = layers or common.default_layers(entry, entry["id"])
             if args.recalibrate or not common.read_proposal(proposal_file, entry["id"], layers):
                 calib_jobs.append((f"calibrate_{key}_{calib_name}", "calibrate", dict(
@@ -131,22 +150,24 @@ def main():
             if arm["plan_dir"] is None:
                 continue
             if args.plan:
+                proposal = {}
                 meta = common.import_plan(args.plan, arm["plan_dir"], arm["entry"]["id"])
             else:
                 proposal = json.loads(arm["proposal_file"].read_text())
                 meta = common.build_plan(proposal, arm["setting"] / 100.0, arm["plan_dir"],
-                                         protect=arm["protect"])
+                                         method=arm["method"], protect=arm["protect"])
             kept = [i for i, k in enumerate(meta["per_layer_k"]) if k < meta["H_kv"]]
             print(f"[plan] {arm['key']} {arm['setting']}%: removed {meta['removed']}/{meta['total']} "
                   f"KV heads = {meta['achieved']:.2%}, merged layers {common.format_layers(kept)}, "
                   f"K={[meta['per_layer_k'][i] for i in kept]} -> {arm['plan_dir']}")
+            common.report_search_check(proposal, meta)
 
     for arm in arms:
         arm["signature"] = common.served_signature(arm["plan_dir"])
 
     if "eval" in stages:
         rows = [] if args.force else common.read_jsonl(results)
-        jobs = []
+        jobs, refits = [], []
         for arm in arms:
             s = setting_name(arm["setting"])
             done = {r["task"] for r in rows if belongs(r, arm, args)}
@@ -155,8 +176,11 @@ def main():
                 continue
             if arm["plan_dir"] is not None:
                 common.check_plan(arm["plan_dir"], arm["entry"]["id"])
+            if "weights" in arm:
+                refits.append(common.refit_job(f"{arm['key']}_{s}", arm["entry"]["id"],
+                                               arm["plan_dir"], arm["weights"], args.calib_text))
             jobs.append((f"eval_{arm['key']}_{s}", "lmeval", dict(
-                model_id=arm["entry"]["id"], tasks=todo, limit=args.limit,
+                model_id=str(arm.get("weights", arm["entry"]["id"])), tasks=todo, limit=args.limit,
                 plan=str(arm["plan_dir"]) if arm["plan_dir"] is not None else None,
                 batch_size=args.batch_size, gpu_memory=args.gpu_memory,
                 max_model_len=args.max_model_len, results=str(results),
@@ -165,6 +189,10 @@ def main():
                 row=dict(model=arm["key"], model_id=arm["entry"]["id"], setting=s,
                          plan=arm.get("plan_name"), signature=arm["signature"],
                          max_model_len=args.max_model_len, begin_token=args.begin_token))))
+        failed = common.run_jobs(refits, gpus, out)
+        if failed:
+            sys.exit(f"refit failed: {failed}")
+        common.report_refits(job[2]["out"] for job in refits)
         failed = common.run_jobs(jobs, gpus, out)
         if failed:
             eval_failed = failed
@@ -184,6 +212,7 @@ def render(out, results, models, settings, tasks, arms, args):
     common.report_other_results([c for c in cells if c not in latest],
                                 [(r["model"], r["setting"], r["task"]) for r in stored
                                  if "setting" in r])
+    variant = common.variant(args, [a["plan_dir"] for a in arms if a["plan_dir"]])
 
     def value(key, setting, task):
         row = latest.get((key, setting_name(setting), task))
@@ -209,7 +238,7 @@ def render(out, results, models, settings, tasks, arms, args):
                 ach = [latest[(key, setting_name(s), t)]["achieved"] for t in tasks
                        if (key, setting_name(s), t) in latest]
                 removed = f"{100.0 * ach[0]:.1f}%" if ach else "--"
-            label = "Baseline" if s == "baseline" else f"{s}%"
+            label = "Baseline" if s == "baseline" else " ".join([f"{s}%", *variant[0]])
             rows.append([entry["label"] if s == settings[0] else "", label] + cells + [avg, loss, removed])
     notes = ["Zero-shot accuracy in percent (acc_norm for PIQA, ARC-C and HellaSwag). "
              "Loss is the mean relative accuracy drop over the tasks. The last column is the "
@@ -218,9 +247,11 @@ def render(out, results, models, settings, tasks, arms, args):
              "The scored prompts start with the begin-of-text token if the tokenizer adds one."
              if args.begin_token == "tokenizer" else
              "The scored prompts leave out the begin-of-text token, except for Gemma."]
+    notes += variant[1]
     if args.limit:
         notes.append(f"Limited to the first {args.limit} documents per task.")
-    common.write_table(out, "table2", "Table 2: accuracy of CRELAY at 20% and 25% reduction",
+    common.write_table(out, "_".join(["table2", *variant[0]]),
+                       "Table 2: accuracy of CRELAY at 20% and 25% reduction",
                        header, rows, notes)
 
 
