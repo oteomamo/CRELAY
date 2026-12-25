@@ -213,7 +213,7 @@ class VotePolicy:
     @staticmethod
     def from_env(**overrides) -> "VotePolicy":
         def _flag(name: str, default: str) -> bool:
-            return os.environ.get(name, default) not in ("0", "false", "False")
+            return os.environ.get(name, default).strip().lower() not in ("0", "off", "false", "no")
 
         pcts = tuple(float(x) for x in os.environ.get(
             "CRELAY_HM_SIM_PCT", "50,75,90").split(","))
@@ -244,6 +244,8 @@ class VotePolicy:
         if p.metric not in ("cosine", "euclidean"):
             raise ValueError(f"[FeatureVote] metric={p.metric!r} must be "
                              f"'cosine' or 'euclidean'")
+        if p.feat_row not in ("block", "final"):
+            raise ValueError(f"[FeatureVote] feat_row={p.feat_row!r} must be 'block' or 'final'")
         if p.degenerate not in ("abstain", "merge"):
             raise ValueError(f"[FeatureVote] degenerate={p.degenerate!r} must "
                              f"be 'abstain' or 'merge'")
@@ -511,7 +513,7 @@ def data_floor(ballot: Ballot) -> int:
 def apply_k_floor(k_selected: int, ballot: Ballot, H_kv: int,
                   policy: VotePolicy) -> Tuple[int, int]:
     floor = 1
-    if policy.k_floor_mode not in ("off", "0", "none"):
+    if policy.k_floor_mode not in ("off", "0", "none", "false", "no"):
         floor = data_floor(ballot)
     floor = min(max(1, floor), H_kv)
     return max(floor, min(k_selected, H_kv)), floor
