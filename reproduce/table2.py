@@ -28,9 +28,10 @@ def parse_args():
     ap.add_argument("--stage", default="calibrate,eval,table",
                     help="comma list of calibrate, eval, table")
     ap.add_argument("--gpus", default=None, help="comma list of GPU indices (default: all visible)")
-    ap.add_argument("--calibration", choices=["short", "long"], default="short",
+    ap.add_argument("--calibration", choices=["short", "final", "long"], default="short",
                     help="short: --calib-prompts prompts of --calib-task, attention among the "
-                         "first five tokens (as in the paper's table). long: prompts of "
+                         "first five tokens (as in the paper's table). final: the same prompts, "
+                         "attention of the final query position (as in Table 4). long: prompts of "
                          "--calib-length tokens, attention of the final query position")
     ap.add_argument("--calib-task", default="piqa")
     ap.add_argument("--calib-prompts", type=int, default=5)
@@ -74,9 +75,9 @@ def main():
         sys.exit("--plan needs exactly one model and one merged setting")
     gpus = common.visible_gpus(args.gpus)
 
-    if args.calibration == "short":
-        calib_name = f"short_{args.calib_task}{args.calib_prompts}"
-        feature = "block5"
+    if args.calibration in ("short", "final"):
+        calib_name = f"{args.calibration}_{args.calib_task}{args.calib_prompts}"
+        feature = "block5" if args.calibration == "short" else "final"
         prompts = dict(source="task", task=args.calib_task, n=args.calib_prompts, offset=0)
     else:
         calib_name = f"long_{args.calib_length}x{args.calib_prompts}"
