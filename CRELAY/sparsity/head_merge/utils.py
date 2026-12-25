@@ -61,13 +61,21 @@ def resolve_calibration_dtype(cfg, requested=None, verbose: bool = True):
     return chosen
 
 
+def _checkpoint_file(model_id: str, name: str) -> Optional[str]:
+    if os.path.isdir(model_id):
+        path = os.path.join(model_id, name)
+    else:
+        try:
+            from huggingface_hub import try_to_load_from_cache
+            path = try_to_load_from_cache(model_id, name)
+        except Exception:
+            return None
+    return path if isinstance(path, str) and os.path.isfile(path) else None
+
+
 def _checkpoint_bytes(model_id: str) -> Optional[int]:
-    try:
-        from huggingface_hub import try_to_load_from_cache
-    except Exception:
-        return None
-    idx = try_to_load_from_cache(model_id, "model.safetensors.index.json")
-    if isinstance(idx, str) and os.path.isfile(idx):
+    idx = _checkpoint_file(model_id, "model.safetensors.index.json")
+    if idx:
         try:
             with open(idx) as f:
                 total = json.load(f).get("metadata", {}).get("total_size")
@@ -77,8 +85,8 @@ def _checkpoint_bytes(model_id: str) -> Optional[int]:
             pass
         shard_dir = os.path.dirname(idx)
     else:
-        single = try_to_load_from_cache(model_id, "model.safetensors")
-        if not (isinstance(single, str) and os.path.isfile(single)):
+        single = _checkpoint_file(model_id, "model.safetensors")
+        if not single:
             return None
         shard_dir = os.path.dirname(single)
     try:
