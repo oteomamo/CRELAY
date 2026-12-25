@@ -134,6 +134,14 @@ def resolve_model(name, overrides=None):
     return key, dict(id=name, label=name.rstrip("/").split("/")[-1], layers=None)
 
 
+def is_gemma(model_id):
+    from transformers import AutoConfig
+    try:
+        return "gemma" in AutoConfig.from_pretrained(model_id).model_type
+    except OSError:
+        return "gemma" in model_id.lower()
+
+
 def parse_model_paths(items):
     out = {}
     for item in items or []:
@@ -759,6 +767,8 @@ def worker_lmeval(job):
               gpu_memory_utilization=float(job.get("gpu_memory", 0.85)),
               max_model_len=int(job.get("max_model_len", 4096)), enable_prefix_caching=False,
               max_num_seqs=batch, batch_size=batch)
+    if job.get("add_bos_token") is not None:
+        kw["add_bos_token"] = bool(job["add_bos_token"])
     kw.update(engine_overrides(model_id, meta))
     print(f"[lmeval] {model_id} plan={job.get('plan') or 'none'} tasks={job['tasks']} "
           f"achieved={(meta or {}).get('achieved', 0.0):.2%}", flush=True)
