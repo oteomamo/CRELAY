@@ -772,10 +772,9 @@ def cluster_similarity_threshold(scores, threshold: float) -> Tuple[int, List[Li
         denom = (sizes[:, None] * sizes[None, :]).astype(np.float32)
         with np.errstate(invalid="ignore", divide="ignore"):
             mean_mat = sum_mat / denom
-        np.fill_diagonal(mean_mat, -np.inf)
-        mean_mat_triu = np.triu(mean_mat, k=1)
-        ij = np.unravel_index(np.argmax(mean_mat_triu), mean_mat_triu.shape)
-        best = mean_mat_triu[ij]
+        mean_mat[np.tril_indices_from(mean_mat)] = -np.inf
+        ij = np.unravel_index(np.argmax(mean_mat), mean_mat.shape)
+        best = mean_mat[ij]
         if not np.isfinite(best) or best < tau:
             break
         i, j = int(ij[0]), int(ij[1])
