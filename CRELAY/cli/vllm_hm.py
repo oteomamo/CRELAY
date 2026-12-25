@@ -832,7 +832,8 @@ def load_frozen_plan(config_path: str, H_kv: int, n_layers: int):
             raise ValueError(
                 f"[HM-Load] {config_path} holds cached votes, without a reduction target "
                 f"applied and for every layer that was voted on, so it may differ from the "
-                f"plan that was served; --hm-plan saves a folder that can be served again")
+                f"plan that was served; --hm-layer-choice measured and --hm-plan save a "
+                f"folder that can be served again")
         saved = {f.name: json.loads(f.read_text()) for f in sorted(Path(config_path).glob("*.json"))
                  if re.fullmatch(r"(meta|per_layer_k|layer_\d+_out_cluster)\.json", f.name)}
         cfg = {"per_layer_k": saved.get("per_layer_k.json"), "meta": saved.get("meta.json", {}),
@@ -893,12 +894,15 @@ def load_frozen_plan(config_path: str, H_kv: int, n_layers: int):
           f"KV heads {total} -> {sum(per_layer_k)} "
           f"(achieved {achieved * 100:.2f}%)")
     print(f"[HM-Load] cluster dir: {out}")
-    return list(per_layer_k), str(out), {
+    stats = {
         "reduction_pct": achieved * 100.0,
         "total_heads_reduced": sum(per_layer_k),
         "arm": name,
         "source_config": str(config_path),
+        "plan_mode": meta.get("mode") or "unknown",
+        "from_refit": "refit" in cfg or "refit" in meta,
     }
+    return list(per_layer_k), str(out), stats
 
 
 def _parse_seq_lengths(value) -> Optional[List[int]]:
@@ -1694,6 +1698,49 @@ def prepare_hm_config(
 
     return per_layer_k, config_dir, hm_stats
 
+def prepare_hm_config_measured(model_id: str, args) -> Tuple[List[int], str, Dict[str, Any]]:
+    import hashlib
+    import re
+
+    from CRELAY.sparsity.head_merge.eligibility import parse_layer_list
+    from CRELAY.sparsity.head_merge.layer_choice import build_measured_plan
+    from CRELAY.sparsity.head_merge.utils import (load_calibration_model,
+                                                  parse_layers_spec)
+
+    model, tokenizer, _ = load_calibration_model(model_id)
+    layers = args.hm_dynamic_layers or args.hm_layer_range
+    n_layers = resolve_model_architecture(model)[2]
+    plan = build_measured_plan(
+        model, tokenizer, args.hm_target_reduction,
+        restrict=parse_layers_spec(layers, n_layers) if layers else None,
+        protect=(parse_layer_list(args.hm_protect_layers)
+                 if args.hm_protect_layers else ()),
+        tp_size=args.tensor_parallel_size,
+        text_file=args.hm_calibration_text, model_id=model_id)
+    del model, tokenizer
+    release_cuda()
+
+    slug = re.sub(r"[^a-z0-9]+", "_", model_id.rstrip("/").split("/")[-1].lower()).strip("_")
+    content = hashlib.sha256(json.dumps([model_id, plan.per_layer_k]).encode()).hexdigest()
+    out_dir = (Path(__file__).resolve().parents[2] / ".bench_cfg"
+               / f"{slug}_measured{int(round(plan.achieved * 100))}_{content[:8]}")
+    plan.save(out_dir)
+    print(f"[HM-Layers] plan saved to: {out_dir}; --hm-load-config with this folder serves it "
+          f"again without a search")
+
+    return plan.per_layer_k, str(out_dir), {
+        "mode": "measured",
+        "per_layer_k": plan.per_layer_k,
+        "total_heads_reduced": sum(plan.per_layer_k),
+        "reduction_pct": 100.0 * plan.achieved,
+        "avg_k_per_layer": sum(plan.per_layer_k) / len(plan.per_layer_k),
+        "merged_layers": plan.merged_layers,
+        "layer_order": plan.provenance["order"],
+        "built_in_questions": plan.provenance["check"],
+        "target_reduction_requested": args.hm_target_reduction,
+    }
+
+
 def apply_target_reduction(per_layer_k, H_kv, n_layers, target_reduction):
     total_baseline = n_layers * H_kv
     target_removed = int(round(target_reduction * total_baseline))
@@ -1828,8 +1875,8 @@ def main():
         help="Serve a saved plan instead of re-deriving one: a JSON file with "
              "per_layer_k (one K per layer), clusters (layer index -> list of "
              "KV-head groups) and an optional meta block, or the folder that "
-             "--hm-plan saved. Re-running calibration can produce a different "
-             "partition. "
+             "--hm-layer-choice measured or --hm-plan saved. Re-running "
+             "calibration can produce a different partition. "
              "Takes precedence over --hm-plan and --hm-dynamic.")
     parser.add_argument("--hm-dynamic", action="store_true")
     parser.add_argument("--hm-dynamic-prompts", type=int, default=3)
@@ -1850,6 +1897,40 @@ def main():
                              "H_kv. K is never rescaled, so the achieved reduction lands "
                              "near the target, and below it when clustering removes fewer "
                              "heads than requested.")
+
+    parser.add_argument("--hm-layer-choice", default="deepest",
+                        choices=["deepest", "measured"],
+                        help="How the layers to merge are picked. deepest: the layers "
+                             "the vote would merge, deepest first, until "
+                             "--hm-target-reduction is reached. measured: no vote; merge "
+                             "whole layers to one KV head (one per GPU with "
+                             "--tensor-parallel-size), adding at each step the layer whose "
+                             "merge changes the model's output least, on calibration text "
+                             "and on its own answers to built-in questions, until the "
+                             "reduction is as near to --hm-target-reduction as whole layers "
+                             "allow. It reads no more than 1,024 tokens at a time, so test "
+                             "long prompts yourself. Eligible are the layers of "
+                             "--hm-dynamic-layers or --hm-layer-range, or all but the "
+                             "first four, without --hm-protect-layers. (default: deepest)")
+    parser.add_argument("--hm-refit", type=str, default=None, metavar="FOLDER",
+                        help="Once the plan is final, refit the weights of the merged "
+                             "layers to it on calibration text, write the model with "
+                             "these weights to FOLDER and serve it from there. Takes as "
+                             "much disk space as the model. The weights belong to this "
+                             "one plan: the folder is refused with any other plan and "
+                             "without one.")
+    parser.add_argument("--hm-refit-mode", default="auto",
+                        choices=["auto", "fitted", "output"],
+                        help="fitted: fit what each shared key and value stores, then "
+                             "refit the output projection; needs q, k and v projections "
+                             "without bias and without per-head norm. output: keep the "
+                             "mean and refit the output projection only. auto: fitted "
+                             "where the model allows it, else output. (default: auto)")
+    parser.add_argument("--hm-calibration-text", type=str, default=None, metavar="FILE",
+                        help="Text file for --hm-layer-choice measured and --hm-refit, best "
+                             "of the kind the model will read and write, because the refit is "
+                             "fitted to it. The last tenth is held out to check the refit. "
+                             "(default: the WikiText-2 training split)")
 
     plan_group = parser.add_argument_group(
         "Head-merge planner (--hm-plan): architecture-aware fencing, "
@@ -1930,6 +2011,40 @@ def main():
     parser.add_argument("--skip-generation", action="store_true")
 
     args = parser.parse_args()
+
+    from CRELAY.sparsity.head_merge.refit import (MANIFEST, check_served_plan, check_target,
+                                                  load_clusters, read_manifest,
+                                                  refit_checkpoint)
+    if args.hm_layer_choice == "measured":
+        if not args.hm_enable or args.hm_plan or args.hm_load_config:
+            parser.error("--hm-layer-choice measured needs --hm-enable and excludes "
+                         "--hm-plan and --hm-load-config")
+        if args.hm_target_reduction is None or not 0.0 < args.hm_target_reduction < 1.0:
+            parser.error("--hm-layer-choice measured needs --hm-target-reduction "
+                         "between 0 and 1")
+    if args.hm_refit is not None and not args.hm_refit.strip():
+        parser.error("--hm-refit needs the name of a folder")
+    if args.hm_refit and not args.hm_enable:
+        parser.error("--hm-refit needs --hm-enable")
+    if args.hm_refit_mode != "auto" and not args.hm_refit:
+        parser.error("--hm-refit-mode needs --hm-refit")
+    if args.hm_calibration_text:
+        if args.hm_layer_choice != "measured" and not args.hm_refit:
+            parser.error("--hm-calibration-text is read by --hm-layer-choice measured "
+                         "and --hm-refit only; the vote does not use it")
+        if not Path(args.hm_calibration_text).is_file():
+            parser.error(f"--hm-calibration-text: no file {args.hm_calibration_text}")
+    if args.lmeval_backend != "vllm" and (args.hm_refit or read_manifest(args.model_id)):
+        parser.error("refitted weights are served by vLLM only; drop --lmeval-backend")
+    if ((args.hm_layer_choice == "measured" or args.hm_refit)
+            and (args.lmeval_backend == "vllm" if args.evaluate else not args.skip_throughput)
+            and os.environ.get("VLLM_ATTENTION_BACKEND") != "TRITON_ATTN"):
+        parser.error("set VLLM_ATTENTION_BACKEND=TRITON_ATTN; vLLM cannot serve merged "
+                     "heads without it")
+    if not (args.hm_enable and args.hm_load_config):
+        check_served_plan(args.model_id)
+    if args.hm_refit:
+        check_target(args.hm_refit, args.model_id)
 
     if args.token_strategy == "sliding_window":
         if args.sliding_window is None or args.sliding_window <= 0:
@@ -2087,6 +2202,7 @@ def main():
     per_layer_k: Optional[List[int]] = None
     offline_dir: Optional[str] = None
     hm_stats: Dict[str, Any] = {}
+    loaded: Dict[str, Any] = {}
 
     if args.hm_enable and args.hm_load_config:
         print("\n" + "=" * 80)
@@ -2094,6 +2210,7 @@ def main():
         print("=" * 80)
         per_layer_k, offline_dir, hm_stats = load_frozen_plan(
             args.hm_load_config, H_kv=H_kv, n_layers=n_layers_cfg)
+        loaded = {name: hm_stats.pop(name) for name in ("plan_mode", "from_refit")}
 
     elif args.hm_enable and args.hm_plan:
         print("\n" + "=" * 80)
@@ -2101,6 +2218,15 @@ def main():
         print("=" * 80)
         per_layer_k, offline_dir, hm_stats = prepare_hm_config_planned(
             model_id=args.model_id, requests=requests, args=args)
+        print(f"[HM-Config] ✓ KV head reduction: "
+              f"{hm_stats.get('reduction_pct', 0):.1f}%")
+
+    elif args.hm_enable and args.hm_layer_choice == "measured":
+        print("\n" + "=" * 80)
+        print("PHASE 1: HEAD-MERGE CONFIGURATION (layers by measured damage)")
+        print("=" * 80)
+        per_layer_k, offline_dir, hm_stats = prepare_hm_config_measured(
+            model_id=args.model_id, args=args)
         print(f"[HM-Config] ✓ KV head reduction: "
               f"{hm_stats.get('reduction_pct', 0):.1f}%")
 
@@ -2156,6 +2282,32 @@ def main():
         print("[HM-Config] WARNING: no plan passed the acceptance test; serving the unmerged "
               "model, as --hm-backoff-exhausted ship_none asks")
         per_layer_k, offline_dir = None, None
+
+    if args.hm_refit and per_layer_k:
+        print("\n" + "=" * 80)
+        print("PHASE 2: REFIT OF THE MERGED LAYERS")
+        print("=" * 80)
+        Path(".bench_cfg").mkdir(exist_ok=True)
+        refit_checkpoint(args.model_id, per_layer_k,
+                         load_clusters(offline_dir, per_layer_k, H_kv),
+                         args.hm_refit, mode=args.hm_refit_mode,
+                         text_file=args.hm_calibration_text,
+                         plan_mode=loaded.get("plan_mode") or hm_stats.get("mode", "vote"))
+        release_cuda()
+        args.model_id = str(Path(args.hm_refit).resolve())
+        per_layer_k, offline_dir, _ = load_frozen_plan(
+            str(Path(args.model_id) / MANIFEST), H_kv=H_kv, n_layers=n_layers_cfg)
+    refitted = check_served_plan(args.model_id, per_layer_k, offline_dir)
+    if refitted:
+        hm_stats["refit"] = {"folder": str(args.model_id),
+                             "source_model": refitted["meta"]["model"],
+                             "mode": refitted["refit"]["mode"],
+                             "held_out_loss": refitted["refit"]["held_out_loss"],
+                             "built_in_questions": refitted["refit"]["check"]}
+    elif loaded.get("from_refit"):
+        print(f"[HM-Load] NOTE: this plan belongs to refitted weights, but {args.model_id} is "
+              f"served with its own weights and the plain merge")
+        hm_stats["arm"] += " (plan only, not refitted)"
 
     print("\n" + "="*80); print("CLEANUP BEFORE VLLM"); print("="*80)
     print("[Cleanup] Releasing any cached GPU memory...")
@@ -2285,6 +2437,9 @@ def main():
         if "target_reduction_requested" in hm_stats:
             summary_line += f" (target was {hm_stats['target_reduction_requested']*100:.1f}%)"
         print(summary_line)
+        if "refit" in hm_stats:
+            print(f"Merged layers refitted: {hm_stats['refit']['mode']} "
+                  f"({hm_stats['refit']['folder']})")
     else:
         print("Head reduction: n/a")
 
