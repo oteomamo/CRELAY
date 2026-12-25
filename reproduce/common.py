@@ -189,6 +189,45 @@ def default_layers(entry, model_id):
     return deepest_layers(model_shape(model_id)[2])
 
 
+def add_plan_options(ap):
+    ap.add_argument("--layer-choice", choices=["deepest", "measured"], default="deepest",
+                    help="deepest: the paper's rule, the voted layers from the deepest up. "
+                         "measured: not the paper's method; no vote, merge whole layers to one KV "
+                         "head, adding at each step the layer whose merge changes the model's "
+                         "output least, on calibration text and on its own answers to built-in "
+                         "questions. It reads no more than 1,024 tokens at a time, so test long "
+                         "prompts yourself. Eligible are the layers of --layers, or all but the "
+                         "first four")
+    ap.add_argument("--refit", action="store_true",
+                    help="not the paper's method; refit the weights of the merged layers to the "
+                         "plan before serving it. Writes one checkpoint of the model's size per "
+                         "model and reduction target under OUT/refit")
+    ap.add_argument("--calib-text", default=None, metavar="FILE",
+                    help="text file for --layer-choice measured and --refit, best of the kind the "
+                         "model will read and write, because the refit is fitted to it. The last "
+                         "tenth is held out to check the refit (default: the WikiText-2 training "
+                         "split)")
+
+
+def check_plan_options(args):
+    if args.layer_choice == "measured" and args.plan:
+        sys.exit("--plan already fixes the layers; drop --layer-choice measured")
+    if args.calib_text:
+        if args.layer_choice != "measured" and not args.refit:
+            sys.exit("--calib-text is read by --layer-choice measured and --refit only; the "
+                     "vote does not use it")
+        if not pathlib.Path(args.calib_text).is_file():
+            sys.exit(f"--calib-text: no file {args.calib_text}")
+        args.calib_text = str(pathlib.Path(args.calib_text).resolve())
+
+
+def text_tag(calib_text):
+    if not calib_text:
+        return ""
+    path = pathlib.Path(calib_text)
+    return f"_{path.stem}-{hashlib.sha256(path.read_bytes()).hexdigest()[:8]}"
+
+
 def layers_tag(layers):
     return f"_layers{format_layers(parse_layers(layers)).replace(',', '+')}" if layers else ""
 
@@ -209,6 +248,71 @@ def read_proposal(path, model_id, layers=None):
     if saved["model_id"] != model_id or (layers and saved["layers"] != sorted(layers)):
         return None
     return saved
+
+
+def measured_calibration(out, key, entry, args, protect, target):
+    from CRELAY.sparsity.head_merge.layer_choice import (FIRST_LAYER, layers_for_target,
+                                                         search_rule)
+    _, h_kv, n_layers = model_shape(entry["id"])
+    pool = [li for li in (parse_layers(args.layers) if args.layers
+                          else range(FIRST_LAYER, n_layers))
+            if li < n_layers and li not in protect]
+    name = f"measured_{format_layers(pool).replace(',', '+')}{text_tag(args.calib_text)}"
+    path = out / "calib" / key / f"{name}.json"
+    needed = min(layers_for_target(h_kv, n_layers, target), len(pool))
+    saved = None if args.recalibrate else read_proposal(path, entry["id"], pool)
+    known = (list(zip(saved["order"], saved["damage"]))
+             if saved and saved.get("rule") == search_rule() else [])
+    return name, path, 0 < needed <= len(known), dict(
+        out=str(path), layers=pool, protect=sorted(protect), target=target,
+        text=args.calib_text, known=known)
+
+
+def refit_name(plan_name, calib_text):
+    return f"{plan_name}_refit{text_tag(calib_text)}"
+
+
+def refit_job(name, model_id, plan_dir, folder, calib_text):
+    return (f"refit_{name}", "refit", dict(model_id=model_id, plan=str(plan_dir),
+                                           out=str(folder), text=calib_text))
+
+
+def refit_id(made):
+    if not made:
+        return None
+    blob = json.dumps(made["refit"]["request"], sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def report_search_check(proposal, meta):
+    if not proposal.get("check"):
+        return
+    from CRELAY.sparsity.head_merge.layer_choice import report_check
+    searched, merged = len(proposal["order"]), sum(k < meta["H_kv"] for k in meta["per_layer_k"])
+    report_check(proposal["check"], "[plan]", "before any refit" + (
+        "" if merged == searched else f", with all {searched} layers of the search merged"))
+
+
+def report_refits(folders):
+    from CRELAY.sparsity.head_merge.layer_choice import report_check
+    from CRELAY.sparsity.head_merge.refit import read_manifest
+    for folder in folders:
+        check = read_manifest(folder)["refit"]["check"]
+        if check:
+            report_check(check, "[refit]", f"after the refit in {folder}")
+
+
+def variant(args, plan_dirs):
+    metas = [load_plan_meta(d) or {} for d in plan_dirs]
+    words, notes = [], []
+    if args.layer_choice == "measured" or any("measured" in str(m.get("mode")) for m in metas):
+        words.append("measured")
+        notes.append("Not the paper's method: the merged layers are chosen by measured damage.")
+    if args.refit or any(m.get("refit") for m in metas):
+        words.append("refit")
+        notes.append("Not the paper's method: the weights of the merged layers are refitted to "
+                     "the plan.")
+    return words, notes
 
 
 def visible_gpus(spec=None):
@@ -316,8 +420,15 @@ def build_plan(proposal, target, out_dir, method="median", protect=()):
     budget_in = list(voted)
     for li in protect:
         budget_in[int(li)] = h_kv
-    with contextlib.redirect_stdout(io.StringIO()):
-        per_layer_k = [int(k) for k in apply_target_reduction(list(budget_in), h_kv, n_layers, target)]
+    if "order" in proposal:
+        from CRELAY.sparsity.head_merge.layer_choice import layers_for_target
+        chosen = proposal["order"][:layers_for_target(h_kv, n_layers, target)]
+        if set(chosen) & {int(li) for li in protect}:
+            raise RuntimeError(f"the measured layers {chosen} include protected ones")
+        per_layer_k = [k if li in chosen else h_kv for li, k in enumerate(voted)]
+    else:
+        with contextlib.redirect_stdout(io.StringIO()):
+            per_layer_k = [int(k) for k in apply_target_reduction(list(budget_in), h_kv, n_layers, target)]
 
     out_dir = pathlib.Path(out_dir)
     shutil.rmtree(out_dir, ignore_errors=True)
@@ -343,6 +454,7 @@ def build_plan(proposal, target, out_dir, method="median", protect=()):
 
 
 def import_plan(source, out_dir, model_id):
+    from CRELAY.sparsity.head_merge.refit import read_manifest
     source, out_dir = pathlib.Path(source), pathlib.Path(out_dir)
     if (source / "metadata.json").exists():
         sys.exit(f"--plan: {source} holds cached votes, without a reduction target applied and for "
@@ -375,6 +487,9 @@ def import_plan(source, out_dir, model_id):
                     removed=removed, total=total, achieved=removed / total,
                     per_layer_k=[int(k) for k in per_layer_k],
                     protected=meta.get("protected", []), imported_from=str(source))
+    weights = refit_id(read_manifest(model_id))
+    if weights:
+        new_meta["refit"] = weights
     (out_dir / "meta.json").write_text(json.dumps(new_meta, indent=1))
     return new_meta
 
@@ -397,13 +512,18 @@ def plan_signature(meta, plan_dir):
     plan_dir = pathlib.Path(plan_dir)
     clusters = {li: json.loads((plan_dir / f"layer_{li}_out_cluster.json").read_text())
                 for li, k in enumerate(meta["per_layer_k"]) if k < meta["H_kv"]}
-    blob = json.dumps([meta["model"], meta["per_layer_k"], clusters], sort_keys=True)
+    weights = [meta["refit"]] if meta.get("refit") else []
+    blob = json.dumps([meta["model"], meta["per_layer_k"], clusters, *weights], sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
 def served_signature(plan_dir):
+    from CRELAY.sparsity.head_merge.refit import read_manifest
     meta = load_plan_meta(plan_dir) if plan_dir is not None else None
-    return plan_signature(meta, plan_dir) if meta else None
+    if not meta or (pathlib.Path(meta["model"]).exists()
+                    and refit_id(read_manifest(meta["model"])) != meta.get("refit")):
+        return None
+    return plan_signature(meta, plan_dir)
 
 
 def task_prompts(task):
@@ -755,8 +875,46 @@ def calibrate_block5(job):
               f"({time.time() - t0:.0f}s)", flush=True)
 
 
+def calibrate_measured(job):
+    from CRELAY.sparsity.head_merge.arch import resolve_model_spec
+    from CRELAY.sparsity.head_merge.layer_choice import choose_layers, search_rule
+    from CRELAY.sparsity.head_merge.utils import load_calibration_model
+
+    model, tok, dtype = load_calibration_model(job["model_id"])
+    spec = resolve_model_spec(model, model_id=job["model_id"])
+    for item in job["items"]:
+        t0 = time.time()
+        picks, check = choose_layers(model, tok, spec, item["target"], item["layers"],
+                                     item["protect"], text_file=item["text"], known=item["known"])
+        order = [li for li, _ in picks]
+        proposal = dict(
+            model_id=job["model_id"], H_q=spec.H_q, H_kv=spec.H_kv, n_layers=spec.n_layers,
+            layers=item["layers"], feature="output_change", rule=search_rule(), check=check,
+            prompts=dict(source="text", text=item["text"] or "wikitext-2-raw-v1 train"),
+            calibration_dtype=str(dtype), order=order, damage=[round(v, 6) for _, v in picks],
+            K={"measured": {str(li): 1 for li in order}},
+            clusters={str(li): {"1": [list(range(spec.H_kv))]} for li in order},
+            seconds=round(time.time() - t0, 1), created=time.strftime("%Y-%m-%dT%H:%M:%S"))
+        out = pathlib.Path(item["out"])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(proposal, indent=1))
+        print(f"[calibrate] {out.name}: order={order} ({time.time() - t0:.0f}s)", flush=True)
+
+
+def worker_refit(job):
+    from CRELAY.sparsity.head_merge.refit import load_clusters, refit_checkpoint
+    meta = load_plan_meta(job["plan"])
+    refit_checkpoint(job["model_id"], meta["per_layer_k"],
+                     load_clusters(job["plan"], meta["per_layer_k"], meta["H_kv"]),
+                     job["out"], text_file=job["text"], plan_mode=meta["mode"])
+
+
 def worker_calibrate(job):
-    if job["feature"] == "final":
+    from CRELAY.sparsity.head_merge.refit import check_served_plan
+    check_served_plan(job["model_id"])
+    if job["feature"] == "measured":
+        calibrate_measured(job)
+    elif job["feature"] == "final":
         calibrate_final_query(job)
     elif job["feature"] == "block5":
         calibrate_block5(job)
@@ -775,7 +933,9 @@ def _require_engine_env():
 
 def activate_plan(model_id, plan_dir, signature=None):
     _require_engine_env()
+    from CRELAY.sparsity.head_merge.refit import check_served_plan
     if not plan_dir:
+        check_served_plan(model_id)
         return None
     meta = load_plan_meta(plan_dir)
     if meta is None:
@@ -786,6 +946,11 @@ def activate_plan(model_id, plan_dir, signature=None):
     if not any(int(k) < int(meta["H_kv"]) for k in meta["per_layer_k"]):
         raise RuntimeError(f"{plan_dir}: the plan merges no layer; refusing to report it "
                            f"as a merged arm")
+    made = check_served_plan(model_id, meta["per_layer_k"], plan_dir)
+    if meta["model"] == model_id and meta.get("refit") != refit_id(made):
+        raise RuntimeError(f"the weights of {model_id} are not those that {plan_dir} was made for; "
+                           f"run the calibrate stage again, in table2.py or table3.py with "
+                           f"--plan {plan_dir}")
     os.environ["CRELAY_HM_PER_LAYER_K"] = json.dumps(meta["per_layer_k"])
     os.environ["CRELAY_HM_CLUSTER_DIR"] = str(plan_dir)
     from CRELAY.sparsity.head_merge.vllm_worker_init import _safe_imports, patch_vllm_for_head_merge
@@ -950,11 +1115,12 @@ def worker_longctx(job):
                       f"({row['seconds']:.0f}s)", flush=True)
 
 
-WORKERS = {"calibrate": worker_calibrate, "lmeval": worker_lmeval, "longctx": worker_longctx}
+WORKERS = {"calibrate": worker_calibrate, "refit": worker_refit, "lmeval": worker_lmeval,
+           "longctx": worker_longctx}
 
 if __name__ == "__main__":
     if len(sys.argv) != 3 or sys.argv[1] not in WORKERS:
-        sys.exit("usage: python reproduce/common.py calibrate|lmeval|longctx <job.json>"
+        sys.exit("usage: python reproduce/common.py calibrate|refit|lmeval|longctx <job.json>"
                  "  (run a table script, not this file)")
     WORKERS[sys.argv[1]](json.loads(pathlib.Path(sys.argv[2]).read_text()))
     print("WORKER_OK", flush=True)
