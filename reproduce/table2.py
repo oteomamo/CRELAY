@@ -45,6 +45,11 @@ def parse_args():
                     help="serve this merge plan (a plan directory or a plan JSON) instead of "
                          "calibrating; needs exactly one model and one merged setting")
     ap.add_argument("--limit", type=int, default=None, help="documents per task (default: all)")
+    ap.add_argument("--begin-token", choices=["gemma-only", "tokenizer"], default="gemma-only",
+                    help="gemma-only: of the scored prompts only Gemma's start with the "
+                         "begin-of-text token. tokenizer: every model's do if its tokenizer adds "
+                         "the token by itself (the default of the pinned lm-eval). The "
+                         "calibration prompts keep the token either way")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--gpu-memory", type=float, default=0.85)
     ap.add_argument("--max-model-len", type=int, default=4096)
@@ -126,7 +131,8 @@ def main():
     if "eval" in stages:
         done = set() if args.force else {
             (r["model"], r["setting"], r.get("plan"), r["task"], r.get("limit"))
-            for r in common.read_jsonl(results)}
+            for r in common.read_jsonl(results)
+            if r.get("begin_token", "tokenizer") == args.begin_token}
         jobs = []
         for arm in arms:
             s = setting_name(arm["setting"])
@@ -141,8 +147,10 @@ def main():
                 plan=str(arm["plan_dir"]) if arm["plan_dir"] is not None else None,
                 batch_size=args.batch_size, gpu_memory=args.gpu_memory,
                 max_model_len=args.max_model_len, results=str(results),
+                add_bos_token=(None if args.begin_token == "tokenizer"
+                               else common.is_gemma(arm["entry"]["id"])),
                 row=dict(model=arm["key"], model_id=arm["entry"]["id"], setting=s,
-                         plan=arm.get("plan_name")))))
+                         plan=arm.get("plan_name"), begin_token=args.begin_token))))
         failed = common.run_jobs(jobs, gpus, out)
         if failed:
             eval_failed = failed
@@ -150,14 +158,16 @@ def main():
 
     if "table" in stages:
         plan_of = {(a["key"], setting_name(a["setting"])): a.get("plan_name") for a in arms}
-        render(out, results, models, settings, tasks, args.limit, plan_of)
+        render(out, results, models, settings, tasks, args.limit, plan_of, args.begin_token)
     if eval_failed:
         sys.exit(f"[eval] failed jobs: {eval_failed}")
 
 
-def render(out, results, models, settings, tasks, limit, plan_of):
+def render(out, results, models, settings, tasks, limit, plan_of, begin_token):
     latest = {}
     for r in common.read_jsonl(results):
+        if r.get("begin_token", "tokenizer") != begin_token:
+            continue
         if r.get("limit") == limit and plan_of.get((r["model"], r["setting"]), "?") == r.get("plan"):
             latest[(r["model"], r["setting"], r["task"])] = r
 
@@ -190,7 +200,10 @@ def render(out, results, models, settings, tasks, limit, plan_of):
     notes = ["Zero-shot accuracy in percent (acc_norm for PIQA, ARC-C and HellaSwag). "
              "Loss is the mean relative accuracy drop over the tasks. The last column is the "
              "reduction the plan achieves; whole layers are kept or dropped, so it lands near "
-             "the target, not on it."]
+             "the target, not on it.",
+             "The scored prompts start with the begin-of-text token if the tokenizer adds one."
+             if begin_token == "tokenizer" else
+             "The scored prompts leave out the begin-of-text token, except for Gemma."]
     if limit:
         notes.append(f"Limited to the first {limit} documents per task.")
     common.write_table(out, "table2", "Table 2: accuracy of CRELAY at 20% and 25% reduction",
