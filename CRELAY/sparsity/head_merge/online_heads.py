@@ -679,14 +679,24 @@ def run_by_category(
     )
 
 
-def _kmeans_inertia(X, k, rs=42, n_init=3, max_iter=300):
+def _compact_rows(X: np.ndarray) -> Tuple[np.ndarray, float]:
+    H, T = X.shape
+    if T <= H:
+        return X, 1e-4
+    C = X.astype(np.float64)
+    C -= C.mean(axis=0, keepdims=True)
+    w, v = np.linalg.eigh(C @ C.T)
+    return (v * np.sqrt(np.clip(w, 0.0, None))).astype(np.float32), 1e-4 * H / T
+
+
+def _kmeans_inertia(X, k, rs=42, n_init=3, max_iter=300, tol=1e-4):
     if k == 1:
         mu = X.mean(axis=0, keepdims=True)
         D = X - mu
         return float(np.sum(D * D))
     return float(KMeans(
         n_clusters=int(k), random_state=rs, n_init=int(n_init), max_iter=int(max_iter),
-        algorithm="elkan", copy_x=False
+        algorithm="elkan", copy_x=False, tol=tol
     ).fit(X).inertia_)
 
 
@@ -704,18 +714,14 @@ def cluster_elbow(scores, max_k: int, percentile: int = 85) -> int:
         return 1
     eff_max_k = min(max_k, n_unique)
 
-    inertias = [
-        _kmeans_inertia(X, k, rs=42, n_init=10, max_iter=300)
-        for k in range(1, eff_max_k + 1)
-    ]
-    total_var = inertias[0]
+    X, tol = _compact_rows(X)
+    total_var = _kmeans_inertia(X, 1)
     if total_var <= 0:
         return 1
-    var_explained = [(total_var - v) / total_var * 100.0 for v in inertias]
-
-    for k, var_pct in enumerate(var_explained, start=1):
-        if var_pct >= float(percentile):
-            return min(k, eff_max_k)
+    for k in range(1, eff_max_k + 1):
+        v = total_var if k == 1 else _kmeans_inertia(X, k, rs=42, n_init=10, max_iter=300, tol=tol)
+        if (total_var - v) / total_var * 100.0 >= float(percentile):
+            return k
     return eff_max_k
 
 
@@ -731,12 +737,13 @@ def cluster_silhouette(
     if n_unique <= 1:
         return 1
     upper_k = max(2, min(max_k, n_samples - 1, n_unique))
+    X, tol = _compact_rows(X) if metric == "euclidean" else (X, 1e-4)
 
     vals: list[tuple[int, float]] = []
     best_s = -1.0
 
     for k in range(2, upper_k + 1):
-        labels = KMeans(n_clusters=k, random_state=42, n_init=3, max_iter=300).fit_predict(X)
+        labels = KMeans(n_clusters=k, random_state=42, n_init=3, max_iter=300, tol=tol).fit_predict(X)
         if np.unique(labels).size < 2 or np.unique(labels).size >= n_samples:
             continue
         try:
