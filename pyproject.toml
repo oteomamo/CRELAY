@@ -1,12 +1,14 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "crelay"
 version = "0.1.0"
-description = "KV-cache compression for LLM inference: attention-similarity KV-head merging and token-axis eviction, applied inside vLLM workers"
+description = "CRELAY: Composable KV-Head Consolidation for LLM Serving"
 readme = "README.md"
+license = "MIT AND Apache-2.0"
+license-files = ["LICENSE", "LICENSES/*.txt"]
 requires-python = ">=3.10"
 dependencies = [
     "vllm==0.11.0",
@@ -24,6 +26,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/oteomamo/CRELAY"
+Documentation = "https://oteomamo.github.io/CRELAY/"
 
 [tool.setuptools.packages.find]
 include = ["CRELAY*"]
