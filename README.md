@@ -1,237 +1,222 @@
+<div align="center">
+
 # CRELAY
 
-KV-cache compression for LLM inference, built around
-[vLLM](https://github.com/vllm-project/vllm).
+## Composable KV-Head Consolidation for LLM Serving
 
-CRELAY reduces the memory cost of attention along two orthogonal axes:
+![ICAART 2027: accepted][icaart-shield]
+[![Documentation][docs-shield]][docs-link]
+[![License: MIT][license-shield]][license-link]
+[![vLLM 0.11.0][vllm-shield]][vllm-link]
+![Python 3.11][python-shield]
 
-| Axis | What it does |
-|---|---|
-| **Head merge** (primary) | Clusters a layer's KV heads by attention-pattern similarity, averages each cluster into a single head, and permanently shrinks `num_kv_heads` so vLLM's allocator provisions a smaller KV cache. |
-| **Token sparsity** (secondary) | Evicts or masks tokens along the sequence axis — H2O heavy-hitter, Recent (drop-the-oldest) and SnapKV policies, used to show that the two axes compose (`reproduce/table3.py`). |
+</div>
 
-The two act on orthogonal axes: head merge on the head axis, token sparsity on the sequence
-axis.
+CRELAY makes the KV cache of a language model smaller, so that one GPU can serve more or longer
+requests at the same time. In the deeper layers it looks for key-value heads that read from the same
+parts of a prompt, lets each group of them share one cache entry, and serves the model in
+[vLLM](https://github.com/vllm-project/vllm) with fewer KV heads.
 
----
+It needs a handful of prompts and a few minutes on one GPU. Nothing is trained, the checkpoint stays
+as it is, every query head keeps working, and vLLM is neither forked nor changed on disk. Every token
+stays in the cache. If you want to drop some as well, [Token eviction](docs/token-eviction.md) shows
+three methods that run on a merged model.
 
-## Requirements
+## Contents
 
-- Linux with an NVIDIA GPU of compute capability 8.0 or newer (Ampere or later): the scripts
-  under `reproduce/` and every bfloat16 checkpoint are served in bfloat16, which vLLM does not
-  run on older GPUs (see also [Calibration dtype](CRELAY/README.md#calibration-dtype))
-- Python 3.11, the tested version (the pinned requirements need 3.11 to 3.13)
-- A C compiler (gcc or clang) on `PATH` and, with a Linux distribution's Python, its
-  development headers (e.g. `python3.11-dev`): Triton compiles a small launcher the first time
-  a kernel runs
+- [How it works](#how-it-works)
+- [Installation](#installation)
+- [Quick start](#quick-start)
+- [Supported models](#supported-models)
+- [Before you rely on it](#before-you-rely-on-it)
+- [The paper's tables](#the-papers-tables)
+- [Documentation](#documentation)
+- [Repository layout](#repository-layout)
+- [Contributing](#contributing)
+- [Reference](#reference)
+- [License](#license)
 
-## Install
+## How it works
 
-One command builds the complete environment — Python 3.11, vLLM 0.11.0, lm-eval and
-CRELAY itself. Run it from the repository root:
+In every layer of a model, *query heads* look back at the text so far, and each of them reads from one
+*KV head*. A KV head stores one key and one value for every token. When the memory for this cache is
+full, new requests have to wait. Often several KV heads serve to look at the same tokens. CRELAY stores
+one average for such a group:
+
+```text
+KV head   looks mostly at           the cache then stores
+
+   0      the newest tokens   ─┐
+   2      the newest tokens   ─┼─   A = average of heads 0, 2 and 5
+   5      the newest tokens   ─┘
+
+   1      names               ─┬─   B = average of heads 1 and 4
+   4      names               ─┘
+
+   3      the first tokens    ─┐
+   6      the first tokens    ─┼─   C = average of heads 3, 6 and 7
+   7      the first tokens    ─┘
+```
+
+All query heads stay. Those that used to read from head 0, 2 or 5 now read from A, and so on.
+
+The groups are found once and then used for every request:
+
+```text
+CALIBRATE   once per model and kind of prompt
+            a few prompts  →  where every KV head looks
+                           →  three rules vote on the number of groups per layer
+                           →  the median decides, similar heads form the groups
+
+PLAN        from the last layer towards the first, until the target is reached
+
+SERVE       inside vLLM, on every request
+            keys and values  →  one average per group  →  a smaller cache
+```
+
+[How it works](docs/how-it-works.md) follows one layer through all of this, with an example you can
+check by hand.
+
+## Installation
+
+You need Linux, an NVIDIA GPU of the Ampere generation or newer with a recent driver, and a C compiler
+(`gcc` or `clang`). With conda, this installs everything else, including Python 3.11 and vLLM 0.11.0:
 
 ```sh
+git clone https://github.com/oteomamo/CRELAY.git
+cd CRELAY
 conda env create -f environment.yml
 conda activate CRELAY
 ```
 
-Without conda, in a Python 3.11 environment:
+Without conda, use an environment with Python 3.11 and replace the last two lines by:
 
 ```sh
-pip install -r requirements.txt   # the exact tested versions
+pip install -r requirements.txt
 pip install -e .
 ```
 
-Check the result:
-
-```sh
-python -c "import vllm, lm_eval.models.vllm_causallms, CRELAY.cli.vllm_hm; print(vllm.__version__)"   # 0.11.0
-```
-
-| File | What it holds |
-|---|---|
-| `requirements.txt` | Pinned versions of the tested stack's direct dependencies: vLLM, torch, transformers, lm-eval and the rest. |
-| `pyproject.toml` | The packages CRELAY needs, with only vLLM pinned. `pip install -e .` on its own resolves the newest compatible versions. |
-| `environment.yml` | The conda environment: Python 3.11, then both of the above. |
-
-`vllm==0.11.0` is pinned because the worker patch is written against that version's
-internals. `lm-eval` supplies every benchmark task and the calibration prompts: accuracy runs
-(`--evaluate`, `--lmeval-task`) and the scripts under `reproduce/` do not start without it.
-Gated checkpoints (Llama, Gemma) need `huggingface-cli login` once.
-
-> **vLLM is never forked or patched on disk.** CRELAY rewrites two vLLM methods *in memory*,
-> inside the worker process, at the last safe moment. Nothing under your `vllm` install is
-> modified.
-
----
+[Installation](docs/installation.md) has a check for the finished setup, notes for the Python of
+Debian and Ubuntu, and the login that Llama and Gemma models need.
 
 ## Quick start
 
+Serve a small model with about a quarter fewer KV heads and measure its accuracy on 500 questions.
+No login is needed:
+
 ```sh
 VLLM_ATTENTION_BACKEND=TRITON_ATTN python -m CRELAY.cli.vllm_hm \
-  --model-id meta-llama/Llama-2-7b-hf \
-  --lmeval-task piqa --evaluate \
-  --max-batch 32 --gpu-mem-util 0.90 \
+  --model-id Qwen/Qwen3-1.7B --max-model-len 4096 \
+  --lmeval-task piqa --evaluate --limit 500 --max-batch 32 \
   --hm-enable --hm-dynamic --hm-dynamic-prompts 5 \
-  --hm-dynamic-layers "[20,31]" --hm-dynamic-strategy median_k \
-  --hm-dynamic-methods "elbow,silhouette,sim" --hm-target-reduction 0.25
+  --hm-dynamic-layers "[17,27]" \
+  --hm-dynamic-methods "elbow,silhouette,sim" \
+  --hm-target-reduction 0.25
 ```
 
-`VLLM_ATTENTION_BACKEND=TRITON_ATTN` is **mandatory** whenever head merge is enabled — see
-[The Triton requirement](CRELAY/README.md#the-triton-requirement).
+Look for these two lines in the output. The first says that the engine merged what was planned, the
+second how much was removed:
 
-Everything runs through the one entry point, `CRELAY/cli/vllm_hm.py`, except the paper's
-tables, which the scripts under `reproduce/` regenerate (see
-[Reproducing the paper's tables](#reproducing-the-papers-tables)). The modules under
-`sparsity/` are libraries they orchestrate.
+```text
+[CRELAY-HM] verified: 11/11 planned layers merged across 28 attention blocks (Qwen3Attention)
+Head reduction: 24.6% (target was 25.0%)
+```
 
-[`CRELAY/README.md`](CRELAY/README.md) explains how the merge reaches vLLM's workers and
-lists the caveats: calibration dtype, hybrid-attention models, achieved versus requested
-reduction.
+An error that ends in `JSONDecodeError: Expecting value` can appear between them. It comes from vLLM's
+usage report and [does no harm](docs/limits.md#while-the-engine-starts).
 
----
+For the original model, run the same command without the `--hm-…` options.
+
+[First run](docs/first-run.md) explains each option and shows how to calibrate on your own prompts.
+[Merge plans](docs/plans.md) shows how to make a plan that you can keep and load in your own program.
 
 ## Supported models
 
-Head merge needs a per-architecture wrapper, because each attention class lays out its
-Q/K/V projections differently. Five families are listed below, each dispatched by class in
-`sparsity/head_merge/vllm_worker_init.py`. **An architecture with no wrapper
-raises** — it does not run unmerged under a merged label:
+| Family | For example |
+|---|---|
+| **Llama** and models built like it | Llama-2, Llama-3.x, Mistral, Ministral-8B, Yi |
+| **Qwen2 and Qwen2.5** | Qwen2.5-7B-Instruct |
+| **Qwen3** | Qwen3-8B, Qwen3-1.7B |
+| **Gemma-3** | gemma-3-4b-it |
 
-| Family | vLLM attention class | Layout | Notes |
-|---|---|---|---|
-| **Llama** 2 / 3.x, Mistral, Ministral, Yi | `LlamaAttention` | fused `qkv_proj` (separate `q_proj` / `k_proj` / `v_proj` on the HuggingFace side) | The reference path. Llama-2 is MHA, Llama-3.x is GQA — same flags either way. Ministral mixes sliding and full attention, so the [hybrid-attention](CRELAY/README.md#hybrid-and-sliding-attention-models) caveat applies. |
-| **Gemma-3** | `Gemma3Attention` | fused `qkv_proj` + per-head `q_norm` / `k_norm` | Merge order is norm → rotary → merge. Both the [dtype](CRELAY/README.md#calibration-dtype) and [hybrid-attention](CRELAY/README.md#hybrid-and-sliding-attention-models) caveats apply. |
-| **Qwen2 / Qwen2.5** | `Qwen2Attention` | fused `qkv_proj`, no `q_norm` | Qwen2.5 carries a bias on `qkv_proj`; the wrapper accounts for it. |
-| **Qwen3** | `Qwen3Attention` | fused `qkv_proj` **with** per-head `q_norm` / `k_norm` | Needs its own wrapper rather than reusing Qwen2's, because the norm changes the merge order. |
-| **Falcon** | `FalconAttention` | fused `query_key_value`, interleaved `[H_kv, groups+2, head_dim]` | Interleaved layout, not a plain concatenation. |
+If CRELAY does not know a model's attention layers, the run stops with an error. It never runs the
+original model and calls it merged. [Models](docs/models.md) has the details and the steps for adding a
+family.
 
-On the HuggingFace side (used for calibration), `online_heads.py` locates the Q and K
-projections with a ladder checked in a deliberate order: Gemma-3 by class name, then fused
-`query_key_value` layouts, then a fused `qkv_proj` without `q_norm`, then separate `q_proj` /
-`k_proj`. When a layer carries per-head `q_norm` / `k_norm` (Gemma-3, Qwen3), they are applied
-before the heads are compared. Getting that order wrong mis-clusters the model silently rather
-than raising.
+## Before you rely on it
 
-MHA vs GQA is derived once, as `H_kv < H_q`, and threaded through clustering, the target
-selection and the worker patch. **There is no GQA-specific entry point** — you pass the same
-flags regardless.
+- **Test the merged model on your own work.** The cost in accuracy depends on the model, the task and
+  the reduction. The paper measures questions with given answers and facts hidden in long texts. If
+  your model writes its own text, start with a small reduction and compare the text with the original's.
+- **Quote the achieved reduction, not the target.** CRELAY removes whole heads in whole layers, so
+  the two are rarely equal.
+- **Do not count on saving memory with Gemma-3 and Ministral.** Some of their layers see only a window
+  of the text, and vLLM normally stores no more than that window for them. It cannot do so once layers
+  are merged. With texts longer than the window, which are common with Gemma-3, this can cost more
+  memory than the merge saves.
+- **The vote in the quick start is not exactly the paper's.** For example, one of the three rules
+  works with three thresholds. The quick start counts them as one vote, the scripts for
+  [the paper's tables](#the-papers-tables) as three.
 
-### Adding a new architecture
+[Limits and errors](docs/limits.md) has the full list and explains the most common messages.
 
-1. Add the import and class to the `mods` table at the top of `vllm_worker_init.py`.
-2. Write a `_mk_wrappers_<family>` builder modelled on the closest existing one. If the model
-   has `q_norm` / `k_norm`, copy Gemma-3 or Qwen3, not Llama — the merge must happen after
-   the per-head norm and after rotary.
-3. Add the corresponding attribute check to the detection ladder in `online_heads.py`,
-   ordered so a more specific signature is tested before a more general one.
-4. Verify against the upstream model file for the vLLM version you run.
-5. Until a wrapper exists, the engine refuses to start rather than serve the architecture
-   unmerged — `sparsity/head_merge/verify.py` checks the constructed model after vLLM loads it,
-   not the imports.
+## The paper's tables
 
----
+`table2.py`, `table3.py` and `table4.py` in the folder `reproduce/` calibrate, evaluate and print
+Tables 2, 3 and 4 of the paper on your GPU. A whole table can take many hours, so start with a small
+part of one:
+
+```sh
+python reproduce/table2.py \
+  --models qwen3-8b --settings baseline,25 --tasks piqa
+```
+
+Results, plans and logs go to `runs/`. [The paper's tables](docs/tables.md) explains all three scripts.
+
+## Documentation
+
+| Page | What it covers |
+|---|---|
+| [Installation](docs/installation.md) and [First run](docs/first-run.md) | from nothing to a merged model and its report |
+| [How it works](docs/how-it-works.md) | attention patterns, votes, groups and layers, by example |
+| [Inside vLLM](docs/inside-vllm.md) | how the merge reaches the engine, the attention kernel, the checks |
+| [Models](docs/models.md) | supported families, sliding windows, number formats, adding a family |
+| [Merge plans](docs/plans.md) | keeping, loading and writing a plan, and an optional test that is not part of the paper |
+| [Measured layers and refit](docs/measured-layers-and-refit.md) | two opt-in methods that are not part of the paper |
+| [Token eviction](docs/token-eviction.md) | combining fewer heads with fewer tokens |
+| [The paper's tables](docs/tables.md) | the three scripts, their options and their output |
+| [Options](docs/options.md) and [Limits and errors](docs/limits.md) | for looking things up |
 
 ## Repository layout
 
-```
-CRELAY/
-  README.md                 how it works, and the caveats
-  cli/vllm_hm.py            the entry point — orchestrates the whole pipeline
-  cli/hm_eval.py            evaluation helpers used by the entry point
-  sparsity/head_merge/      calibration, clustering, K selection, the vLLM worker
-                            patch, and the arbitrary-K Triton attention kernel
-    merge_core.py           engine-neutral merge geometry
-  sparsity/token_sparsity/  H2O, SnapKV and ratio-based token eviction
-  config/                   cached cluster plans, keyed by model and task (created on first use)
-reproduce/                  table2.py, table3.py, table4.py (shared code in common.py) —
-                            regenerate the paper's Tables 2-4; each prints its options
-                            with --help
+```text
+CRELAY/                      the library
+  cli/vllm_hm.py             command line: calibrate, plan, serve, measure
+  sparsity/head_merge/       votes, groups, plans, vLLM hook, attention kernel
+  sparsity/token_sparsity/   token eviction, to show that both can be combined
+reproduce/                   scripts for the paper's tables and for finding layers a model needs
+docs/                        the documentation
 ```
 
-### Where to look first
+## Contributing
 
-| Question | File |
-|---|---|
-| Calibration dtype and placement | `sparsity/head_merge/utils.py` |
-| Feature construction, architecture detection | `sparsity/head_merge/online_heads.py` |
-| K selection and the vote | `sparsity/head_merge/dynamic_heads.py`, `feature_vote.py` |
-| Config cache keys | `sparsity/head_merge/config_cache.py` |
-| The worker patch, tensor parallelism | `sparsity/head_merge/vllm_worker_init.py` |
-| The attention kernel | `sparsity/head_merge/triton_hm_attention.py`, routed by `hm_attention_patch.py` |
-| Engine-neutral merge geometry | `sparsity/head_merge/merge_core.py` |
+Issues and pull requests are welcome. A guide for contributors is coming soon.
 
----
+## Reference
 
-## Reproducing the paper's tables
+The paper has been accepted at ICAART 2027. Its link and the citation are coming soon.
 
-`reproduce/table2.py`, `table3.py` and `table4.py` regenerate Tables 2, 3 and 4 of the paper
-from the library alone. Each one calibrates, builds the merge plans, evaluates and prints its
-table. With no options it runs the whole table; its options select single cells:
+## License
 
-```sh
-python reproduce/table2.py --models llama3.1-8b --settings baseline,25 --tasks rte
-python reproduce/table3.py --models qwen3-8b --arms crelay --evictions none --tasks niah --lengths 2048
-```
+CRELAY is released under the [MIT License](LICENSE). The attention kernel in
+[`triton_hm_attention.py`](CRELAY/sparsity/head_merge/triton_hm_attention.py) is derived from vLLM and
+stays under the [Apache License 2.0](LICENSES/Apache-2.0.txt).
 
-Output goes to `runs/tableN/` in the repository: the table as `tableN.md` and `tableN.csv`,
-every measured cell in `results.jsonl`, and one log per job under `logs/`. A rerun reuses the
-cells that are already measured.
-
----
-
-## More examples
-
-**Throughput, all layers, GQA model**
-
-```sh
-VLLM_ATTENTION_BACKEND=TRITON_ATTN python -m CRELAY.cli.vllm_hm \
-  --model-id meta-llama/Llama-3.1-8B \
-  --data prompts.json \
-  --limit 2000 --max-batch 512 --gpu-mem-util 0.90 \
-  --hm-enable --hm-dynamic --hm-dynamic-prompts 5 \
-  --hm-dynamic-layers "[0,31]" --hm-dynamic-strategy median_k \
-  --hm-dynamic-methods "elbow,silhouette,sim" --hm-target-reduction 0.25
-```
-
-`--data` takes a JSON list of requests, each an object with a `prompt` and a
-`max_new_tokens`.
-
-**Head merge composed with H2O token eviction**
-
-```sh
-VLLM_ATTENTION_BACKEND=TRITON_ATTN python -m CRELAY.cli.vllm_hm \
-  --model-id meta-llama/Llama-2-7b-hf \
-  --data prompts.json \
-  --limit 2000 --max-batch 512 --gpu-mem-util 0.90 \
-  --hm-enable --hm-dynamic --hm-dynamic-prompts 5 \
-  --hm-dynamic-layers "[0,31]" --hm-dynamic-strategy median_k \
-  --hm-dynamic-methods "elbow,silhouette,sim" --hm-target-reduction 0.25 \
-  --token-strategy h2o_heavy_hitter --hh-ratio 0.4 --recent-ratio 0.4
-```
-
-**Gemma-3, with the model length pinned so the cache fits**
-
-```sh
-VLLM_ATTENTION_BACKEND=TRITON_ATTN python -m CRELAY.cli.vllm_hm \
-  --model-id google/gemma-3-12b-pt \
-  --lmeval-task piqa --evaluate \
-  --max-batch 32 --gpu-mem-util 0.90 --max-model-len 8192 \
-  --hm-enable --hm-dynamic --hm-dynamic-prompts 5 \
-  --hm-dynamic-layers "[0,47]" --hm-dynamic-strategy median_k \
-  --hm-dynamic-methods "elbow,silhouette,sim" --hm-target-reduction 0.25
-```
-
-**Tensor-parallel run**
-
-```sh
-VLLM_ATTENTION_BACKEND=TRITON_ATTN python -m CRELAY.cli.vllm_hm \
-  --model-id Qwen/Qwen3-8B --tp 2 \
-  --lmeval-task piqa --evaluate \
-  --max-batch 32 --gpu-mem-util 0.90 \
-  --hm-enable --hm-dynamic --hm-dynamic-prompts 5 \
-  --hm-dynamic-layers "[0,35]" --hm-dynamic-strategy median_k \
-  --hm-dynamic-methods "elbow,silhouette,sim" --hm-target-reduction 0.25
-```
-
-**Baseline** — drop `--hm-enable` and every `--hm-*` flag; keep the data source and mode.
+[icaart-shield]: https://img.shields.io/badge/ICAART%202027-accepted-702838
+[docs-shield]: https://img.shields.io/badge/docs-read%20online-2f6f8f
+[docs-link]: https://oteomamo.github.io/CRELAY/
+[license-shield]: https://img.shields.io/badge/license-MIT-3c7a3c
+[license-link]: LICENSE
+[vllm-shield]: https://img.shields.io/badge/vLLM-0.11.0-555555
+[vllm-link]: https://github.com/vllm-project/vllm/releases/tag/v0.11.0
+[python-shield]: https://img.shields.io/badge/python-3.11-555555
