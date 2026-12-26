@@ -1,0 +1,66 @@
+site_name: CRELAY
+site_description: Composable KV-Head Consolidation for LLM Serving
+site_url: https://oteomamo.github.io/CRELAY/
+repo_url: https://github.com/oteomamo/CRELAY
+repo_name: oteomamo/CRELAY
+
+theme:
+  name: material
+  font:
+    text: IBM Plex Sans
+    code: IBM Plex Mono
+  icon:
+    logo: material/layers-triple-outline
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - navigation.sections
+    - navigation.footer
+    - navigation.top
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+
+extra_css:
+  - assets/extra.css
+
+markdown_extensions:
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.superfences
+
+nav:
+  - Overview: index.md
+  - Getting started:
+      - Installation: installation.md
+      - First run: first-run.md
+  - Concepts:
+      - How it works: how-it-works.md
+      - Inside vLLM: inside-vllm.md
+      - Models: models.md
+  - Guides:
+      - Merge plans: plans.md
+      - Measured layers and refit: measured-layers-and-refit.md
+      - Token eviction: token-eviction.md
+      - The paper's tables: tables.md
+  - Reference:
+      - Options: options.md
+      - Limits and errors: limits.md
+      - Paper: paper.md
